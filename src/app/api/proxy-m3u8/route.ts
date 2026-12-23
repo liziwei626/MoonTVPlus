@@ -77,20 +77,38 @@ export async function GET(request: NextRequest) {
 
     // 获取原始 m3u8 内容
     const m3u8UrlObj = new URL(m3u8Url);
-    const response = await fetch(m3u8Url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': '*/*',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Referer': `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
-      },
-    });
+    // 上游 CDN 偶发 404/502（边缘节点抖动），重试 3 次再判失败
+    let response: Response | null = null;
+    let lastStatus = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const r = await fetch(m3u8Url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': '*/*',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Referer': `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
+            'Cache-Control': 'no-cache',
+          },
+          cache: 'no-store',
+        });
+        if (r.ok) {
+          response = r;
+          break;
+        }
+        lastStatus = r.status;
+        try { await r.body?.cancel(); } catch {}
+      } catch {
+        lastStatus = lastStatus || 502;
+      }
+      if (attempt < 2) await new Promise((res) => setTimeout(res, 300 * (attempt + 1)));
+    }
 
-    if (!response.ok) {
+    if (!response) {
       return NextResponse.json(
         { error: '获取 m3u8 文件失败' },
-        { status: response.status }
+        { status: lastStatus || 502 }
       );
     }
 
