@@ -28,7 +28,7 @@ async function searchWithCache(
   query: string,
   page: number,
   url: string,
-  timeoutMs = 8000
+  timeoutMs = 5000
 ): Promise<{ results: SearchResult[]; pageCount?: number }> {
   // 先查缓存
   const cached = getCachedSearchPage(apiSite.key, query, page);
@@ -55,6 +55,9 @@ async function searchWithCache(
     if (!response.ok) {
       if (response.status === 403) {
         setCachedSearchPage(apiSite.key, query, page, 'forbidden', []);
+      } else if (response.status >= 500) {
+        // 5xx 说明源站本身挂了，短时负缓存避免反复等待
+        setCachedSearchPage(apiSite.key, query, page, 'error', []);
       }
       return { results: [] };
     }
@@ -135,6 +138,9 @@ async function searchWithCache(
     const aborted = error?.name === 'AbortError' || error?.code === 20 || error?.message?.includes('aborted');
     if (aborted) {
       setCachedSearchPage(apiSite.key, query, page, 'timeout', []);
+    } else {
+      // 网络层错误（DNS 失败、连接被拒等）同样负缓存，避免拖慢后续搜索
+      setCachedSearchPage(apiSite.key, query, page, 'error', []);
     }
     return { results: [] };
   }
@@ -150,7 +156,7 @@ export async function searchFromApi(
       apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
 
     // 使用新的缓存搜索函数处理第一页
-    const firstPageResult = await searchWithCache(apiSite, query, 1, apiUrl, 8000);
+    const firstPageResult = await searchWithCache(apiSite, query, 1, apiUrl, 5000);
     const results = firstPageResult.results;
     const pageCountFromFirst = firstPageResult.pageCount;
 
@@ -175,7 +181,7 @@ export async function searchFromApi(
 
         const pagePromise = (async () => {
           // 使用新的缓存搜索函数处理分页
-          const pageResult = await searchWithCache(apiSite, query, page, pageUrl, 8000);
+          const pageResult = await searchWithCache(apiSite, query, page, pageUrl, 5000);
           return pageResult.results;
         })();
 
