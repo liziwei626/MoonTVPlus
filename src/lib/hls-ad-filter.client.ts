@@ -3,15 +3,7 @@
    两个页面都从这里拿 filterAdsFromM3U8 / createAdFilteringHlsLoader /
    loadCustomAdFilterCode，别再各自复制一份。改过滤规则只改这里。 */
 
-const AD_KEYWORDS = [
-  'sponsor',
-  '/ad/',
-  '/ads/',
-  'advert',
-  'advertisement',
-  '/adjump',
-  'redtraffic',
-];
+import { filterAdsFromM3U8Smart } from '@/lib/m3u8-ad-filter';
 
 export function filterAdsFromM3U8(
   type: string,
@@ -46,40 +38,8 @@ export function filterAdsFromM3U8(
     }
   }
 
-  // 默认规则：按关键字丢广告分段
-  if (!m3u8Content) return '';
-
-  const lines = m3u8Content.split('\n');
-  const filteredLines: string[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // #EXT-X-DISCONTINUITY 直接去掉
-    if (line.includes('#EXT-X-DISCONTINUITY')) {
-      i++;
-      continue;
-    }
-
-    // #EXTINF 下一行是分段地址，命中广告关键字就把两行一起丢
-    if (line.includes('#EXTINF:')) {
-      if (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        const containsAdKeyword = AD_KEYWORDS.some((keyword) =>
-          nextLine.toLowerCase().includes(keyword.toLowerCase())
-        );
-        if (containsAdKeyword) {
-          i += 2;
-          continue;
-        }
-      }
-    }
-
-    filteredLines.push(line);
-    i++;
-  }
-
-  return filteredLines.join('\n');
+  // 默认规则：与服务端 proxy-m3u8 共用的增强算法（关键字 + 标记块 + 异质块识别）
+  return filterAdsFromM3U8Smart(type, m3u8Content);
 }
 
 /**
