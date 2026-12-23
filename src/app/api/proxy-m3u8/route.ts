@@ -77,11 +77,11 @@ export async function GET(request: NextRequest) {
 
     // 获取原始 m3u8 内容
     const m3u8UrlObj = new URL(m3u8Url);
-    // 上游 CDN 边缘节点抖动明显（同一 URL 直连 200、经 Cloudflare 出网偶发 404/502），
-    // 重试 4 次、延迟指数递增，尽量把抖动吃掉。
+    // 上游 CDN 边缘节点抖动明显（同一 URL 直连 200、经 Cloudflare 出网偶发 404/502，
+    // 且两个解析 IP 里有一个会短暂返回 404），重试 8 次、延迟递增把抖动吃掉。
     let response: Response | null = null;
     let lastStatus = 0;
-    const retryDelays = [0, 250, 600, 1200];
+    const retryDelays = [0, 200, 400, 600, 800, 1000, 1200, 1500];
     for (let attempt = 0; attempt < retryDelays.length; attempt++) {
       if (retryDelays[attempt] > 0) {
         await new Promise((res) => setTimeout(res, retryDelays[attempt]));
