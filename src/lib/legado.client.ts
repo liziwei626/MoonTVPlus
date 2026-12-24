@@ -705,11 +705,15 @@ function cssEscapeIdent(value: string) {
   return escaped.replace(/^(\d)/, '\\3$1 ');
 }
 
-// 摘掉 legado 的索引后缀（.0 / [0] / !0 / [0:2]），返回主体与后缀以便原样接回选择器。
+// 摘掉 legado 的索引后缀（.0 / .1:2:3 / [0] / [0:2] / !0 / !0:-1），返回主体与后缀以便原样接回选择器。
 function splitLegadoIndexSuffix(value: string) {
-  const match = value.match(/(?:\[-?\d*(?::-?\d+)?(?::\d+)?\]|!-?\d+|\.-?\d+)$/);
-  if (!match) return { body: value, suffix: '' };
-  return { body: value.slice(0, match.index), suffix: value.slice(match.index) };
+  const bracket = value.match(/\[([^\]]+)\]$/);
+  if (bracket) return { body: value.slice(0, bracket.index), suffix: bracket[0] };
+  const excl = value.match(/!(-?\d+(?::-?\d+)*)$/);
+  if (excl) return { body: value.slice(0, excl.index), suffix: excl[0] };
+  const dot = value.match(/\.(-?\d+(?::-?\d+)*)$/);
+  if (dot) return { body: value.slice(0, dot.index), suffix: dot[0] };
+  return { body: value, suffix: '' };
 }
 
 function normalizeLegadoSelector(selector: string) {
@@ -778,38 +782,69 @@ function findWithSelf(current: cheerio.Cheerio<any>, selector: string): cheerio.
   return self.add(descendants);
 }
 
+function resolveIndex(raw: string, length: number) {
+  const num = Number(raw);
+  return num < 0 ? length + num : num;
+}
+
+function pickIndexes(base: cheerio.Cheerio<any>, spec: string, sliceMode = false) {
+  const length = base.length;
+  if (length === 0) return base;
+  const parts = spec.split(':').map((item) => item.trim());
+  if (sliceMode && parts.length === 2) {
+    const start = parts[0] === '' ? 0 : resolveIndex(parts[0], length);
+    const end = parts[1] === '' ? length : resolveIndex(parts[1], length);
+    return base.slice(Math.max(0, start), Math.max(0, end));
+  }
+  const indexes = new Set<number>();
+  for (const part of parts) {
+    if (part === '') continue;
+    const idx = resolveIndex(part, length);
+    if (idx >= 0 && idx < length) indexes.add(idx);
+  }
+  if (indexes.size === 0) return cheerio.load('')('');
+  return base.filter((index) => indexes.has(index));
+}
+
+function excludeIndexes(base: cheerio.Cheerio<any>, spec: string) {
+  const length = base.length;
+  if (length === 0) return base;
+  // Legado 的排除语法是索引列表：`!0` 排除第 0 个，`!0:-1` 排除第一个和最后一个，`!0:1:2` 排除前三个。
+  const excluded = new Set<number>();
+  for (const part of spec.split(':')) {
+    if (part.trim() === '') continue;
+    const idx = resolveIndex(part.trim(), length);
+    if (idx >= 0 && idx < length) excluded.add(idx);
+  }
+  if (excluded.size === 0) return base;
+  return base.filter((index) => !excluded.has(index));
+}
+
 function applyLegadoIndexSelector(current: cheerio.Cheerio<any>, selector: string): { current: cheerio.Cheerio<any>; selector: string } {
-  let normalized = selector.trim();
-  const exclude = normalized.match(/(?:\[!(-?\d+)\]|!(-?\d+))$/);
-  if (exclude) {
-    normalized = normalized.slice(0, exclude.index).trim();
-    current = normalized ? findWithSelf(current, normalized) : current;
-    const idx = Number(exclude[1] ?? exclude[2]);
-    const real = idx < 0 ? current.length + idx : idx;
-    return { current: current.filter((index) => index !== real), selector: '' };
+  const normalized = selector.trim();
+  const bracket = normalized.match(/^(.*)\[([^\]]+)\]$/);
+  if (bracket) {
+    const body = bracket[1].trim();
+    const content = bracket[2].trim();
+    const base = body ? findWithSelf(current, body) : current;
+    if (/^-?\d+(?::-?\d+)*$/.test(content)) {
+      return { current: pickIndexes(base, content, content.includes(':')), selector: '' };
+    }
+    if (content.startsWith('!')) {
+      return { current: excludeIndexes(base, content.slice(1)), selector: '' };
+    }
+    return { current: base, selector: '' };
   }
-  const range = normalized.match(/(?:\[(-?\d*):(-?\d*)(?::(-?\d+))?\]|\.(-?\d*):(-?\d*)(?::(-?\d+))?)$/);
-  if (range) {
-    normalized = normalized.slice(0, range.index).trim();
-    current = normalized ? findWithSelf(current, normalized) : current;
-    const length = current.length;
-    const startRaw = range[1] ?? range[4];
-    const endRaw = range[2] ?? range[5];
-    const start = startRaw ? Number(startRaw) : 0;
-    const end = endRaw ? Number(endRaw) : length;
-    const realStart = start < 0 ? length + start : start;
-    const realEnd = end < 0 ? length + end : end;
-    const step = Number(range[3] ?? range[6] ?? 1) || 1;
-    const sliced = current.slice(realStart, realEnd);
-    return { current: step === 1 ? sliced : sliced.filter((_, index) => index % Math.abs(step) === 0), selector: '' };
+  const excl = normalized.match(/^(.*?)!(-?\d+(?::-?\d+)*)$/);
+  if (excl) {
+    const body = excl[1].trim();
+    const base = body ? findWithSelf(current, body) : current;
+    return { current: excludeIndexes(base, excl[2]), selector: '' };
   }
-  const indexMatch = normalized.match(/(?:\[(-?\d+)\]|\.(-?\d+))$/);
-  if (indexMatch) {
-    normalized = normalized.slice(0, indexMatch.index).trim();
-    current = normalized ? findWithSelf(current, normalized) : current;
-    const idx = Number(indexMatch[1] ?? indexMatch[2]);
-    const real = idx < 0 ? current.length + idx : idx;
-    return { current: current.eq(real), selector: '' };
+  const dot = normalized.match(/^(.*?)\.(-?\d+(?::-?\d+)*)$/);
+  if (dot && dot[1].trim()) {
+    const base = findWithSelf(current, dot[1].trim());
+    return { current: pickIndexes(base, dot[2]), selector: '' };
   }
   return { current, selector: normalized };
 }
@@ -828,7 +863,7 @@ function applyLegadoSelector($: cheerio.CheerioAPI, current: cheerio.Cheerio<any
   if (
     tokens.length > 1
     && tokens.every((token) => !/[>+~]/.test(token))
-    && tokens.some((token) => /(?:\[!?\-?\d+\]|\[-?\d*:|-?\d+\]$|\.-?\d+(?::\-?\d*){0,2})$/.test(token))
+    && tokens.some((token) => /(?:\[[^\]]+\]|!-?\d+(?::-?\d+)*|-?\d+\]$|\.-?\d+(?::\-?\d*){0,2})$/.test(token))
   ) {
     let next = current;
     for (const token of tokens) {
@@ -1989,3 +2024,5 @@ export class LegadoClient {
 }
 
 export const legadoClient = new LegadoClient();
+
+export const __dbg = { fetchText, selectElements, applyLegadoSelector };
