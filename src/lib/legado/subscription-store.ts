@@ -32,7 +32,10 @@ interface StoredManifest {
 const CHUNK_SIZE = Number(process.env.LEGADO_SUBSCRIPTION_CHUNK_SIZE || 100);
 const TIMEOUT_MS = Number(process.env.LEGADO_SUBSCRIPTION_TIMEOUT_MS || process.env.LEGADO_TIMEOUT_MS || 30000);
 const MAX_BYTES = Number(process.env.LEGADO_SUBSCRIPTION_MAX_BYTES || 20 * 1024 * 1024);
-const sourcesCache = new Map<string, BookSource[]>();
+// 每个 isolate 都有一份内存缓存，订阅刷新/删除只发生在其中一个 isolate。
+// 缓存里记住 manifest 的 hash，读取时和 D1 里的 manifest 对比，不一致就重新加载，
+// 否则不同边缘节点会看到不同版本的书源列表。
+const sourcesCache = new Map<string, { hash: string; sources: BookSource[] }>();
 const sourcesLoadPromises = new Map<string, Promise<BookSource[]>>();
 
 function stableId(input: string) {
@@ -184,20 +187,25 @@ export const legadoSubscriptionStore = {
     const manifest: StoredManifest = { id, name, url, hash, sourceCount: sources.length, chunkCount, updatedAt: Date.now(), etag, lastModified };
     await db.setGlobalValue(manifestKey(id), JSON.stringify(manifest));
     sourcesLoadPromises.delete(id);
-    sourcesCache.set(id, sources);
+    sourcesCache.set(id, { hash, sources });
     return { id, name, url, enabled: true, sourceCount: sources.length, lastSyncAt: manifest.updatedAt, lastSuccessAt: manifest.updatedAt, lastError: '' };
   },
 
   async getSources(id: string): Promise<BookSource[]> {
+    const manifest = await readManifest(id);
+    if (!manifest) {
+      sourcesCache.delete(id);
+      return [];
+    }
     const cached = sourcesCache.get(id);
-    if (cached) return cached;
+    if (cached && cached.hash === manifest.hash) return cached.sources;
 
     const pending = sourcesLoadPromises.get(id);
     if (pending) return pending;
 
     const promise = readSourcesFromDb(id)
       .then((sources) => {
-        sourcesCache.set(id, sources);
+        sourcesCache.set(id, { hash: manifest.hash, sources });
         sourcesLoadPromises.delete(id);
         return sources;
       })
