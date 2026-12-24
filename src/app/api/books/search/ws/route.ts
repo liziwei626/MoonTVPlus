@@ -44,8 +44,13 @@ export async function GET(request: NextRequest) {
 
         send({ type: 'start', totalSources: sources.length });
 
-        await Promise.all(
-          sources.map(async (source) => {
+        // 控制并发：Workers 单次调用 subrequest 上限 50，全源同时发请求会触发
+        // “Too many subrequests by single Worker invocation”。
+        let cursor = 0;
+        const concurrency = 4;
+        const worker = async () => {
+          while (cursor < sources.length) {
+            const source = sources[cursor++];
             try {
               const result = await bookProvider.searchBooksSource(q, source);
               completedSources += 1;
@@ -73,8 +78,9 @@ export async function GET(request: NextRequest) {
                 totalSources: sources.length,
               });
             }
-          })
-        );
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, sources.length) }, () => worker()));
 
         send({
           type: 'complete',

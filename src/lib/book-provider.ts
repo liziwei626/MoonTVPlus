@@ -51,14 +51,21 @@ export class BookProvider {
     const sources = await this.getSearchSources(sourceId);
     const results: BookListItem[] = [];
     const failedSources: BookSearchFailure[] = [];
-    await Promise.all(sources.map(async (source) => {
-      try {
-        const sourceResult = await this.searchBooksSource(q, source);
-        results.push(...sourceResult.results);
-      } catch (error) {
-        failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+    // 书源数量多，逐个并发会在 Workers 里打爆单次调用的 subrequest 上限（50）。
+    const concurrency = 4;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < sources.length) {
+        const source = sources[cursor++];
+        try {
+          const sourceResult = await this.searchBooksSource(q, source);
+          results.push(...sourceResult.results);
+        } catch (error) {
+          failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+        }
       }
-    }));
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, sources.length) }, () => worker()));
     return { results, failedSources };
   }
 

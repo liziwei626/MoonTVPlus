@@ -2,6 +2,7 @@
 import * as cheerio from 'cheerio/slim';
 import crypto from 'crypto';
 import he from 'he';
+import iconv from 'iconv-lite';
 import vm from 'vm';
 import { DOMParser } from '@xmldom/xmldom';
 import xpath from 'xpath';
@@ -32,7 +33,9 @@ interface ResolvedLegadoConfig {
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.LEGADO_TIMEOUT_MS || process.env.OPDS_TIMEOUT_MS || 20000);
 const MAX_TEXT_BYTES = Number(process.env.LEGADO_MAX_TEXT_BYTES || 3 * 1024 * 1024);
-const DEFAULT_LEGADO_SEARCH_PAGES = Number(process.env.LEGADO_SEARCH_PAGES || 5);
+// 全源搜索时每个源只取第一页：Workers 单次请求的 subrequest 上限是 50，
+// 21 个书源每个多翻一页就会直接打爆（Too many subrequests）。
+const DEFAULT_LEGADO_SEARCH_PAGES = Number(process.env.LEGADO_SEARCH_PAGES || 1);
 const textCache = new Map<string, { expiresAt: number; data: string }>();
 const searchCache = new Map<string, { expiresAt: number; data: BookListItem[] }>();
 const detailCache = new Map<string, { expiresAt: number; data: BookDetail }>();
@@ -167,6 +170,19 @@ function encodeRuleParam(value: string) {
   return encodeURIComponent(value).replace(/%20/g, '+');
 }
 
+function encodeRuleParamByCharset(value: string, charset?: string) {
+  if (!isGbkCharset(charset)) return encodeRuleParam(value);
+  try {
+    return iconv.encode(value, 'gb18030').toString('binary').replace(/[\s\S]/g, (ch) => {
+      const code = ch.charCodeAt(0);
+      if (code < 0x80) return encodeURIComponent(ch);
+      return `%${code.toString(16).toUpperCase().padStart(2, '0')}`;
+    });
+  } catch {
+    return encodeRuleParam(value);
+  }
+}
+
 function encryptTongrenKeyword(plainText: string) {
   const passphrase = 'zc89s30ipHG2Dw';
   const key = Buffer.alloc(32);
@@ -210,19 +226,19 @@ function safeEvalTemplateExpression(expr: string, keyword: string, page: number)
   }
 }
 
-function renderTemplateExpressions(raw: string, keyword = '', page = 1) {
+function renderTemplateExpressions(raw: string, keyword = '', page = 1, encodeParam: (value: string) => string = encodeRuleParam) {
   return raw.replace(/<([^,<>]*),\s*\{\{(.*?)\}\}>/g, (_, prefix, expr) => {
     const value = safeEvalTemplateExpression(String(expr).trim(), keyword, page);
     return value ? `${prefix || ''}${value}` : '';
   }).replace(/\{\{(.*?)\}\}/g, (_, expr) => {
     const value = String(expr).trim();
-    if (/^(key|keyword|searchTerms)$/.test(value)) return encodeRuleParam(keyword || '');
+    if (/^(key|keyword|searchTerms)$/.test(value)) return encodeParam(keyword || '');
     if (/^(page|pageIndex)$/.test(value)) return String(page);
     const evaluated = safeEvalTemplateExpression(value, keyword, page);
     // 表达式里如果已经显式调用 encodeURIComponent/encodeURI/java.encodeURI，
     // 结果就是编码后的参数，不能再 encode 一次，否则会把 % 编成 %25。
     if (/\b(?:encodeURIComponent|encodeURI|java\.encodeURI|java\.encodeURIComponent)\s*\(/.test(value)) return evaluated;
-    return encodeRuleParam(evaluated);
+    return encodeParam(evaluated);
   });
 }
 
@@ -254,6 +270,7 @@ function makeSourceRuntime(source: any, baseUrl?: string) {
     getVariable: () => variable,
     getLoginInfoMap: () => ({}),
     getKey: () => raw.key || raw.bookSourceUrl || baseUrl || '',
+    getUrl: () => raw.bookSourceUrl || baseUrl || '',
   };
 }
 
@@ -301,6 +318,15 @@ function runJsSnippetRaw(code: string, context: Record<string, any>, timeout = 1
   const sandbox: Record<string, any> = {
     ...context,
     source: sourceRuntime,
+    host: () => {
+      const raw = String((context.source && (context.source.bookSourceUrl || context.source.url)) || context.baseUrl || '').trim();
+      const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw.replace(/^\/+/, '')}`;
+      try {
+        return new URL(withProto).origin;
+      } catch {
+        return withProto.replace(/\/+$/, '');
+      }
+    },
     book: context.book || {},
     java,
     cookie,
@@ -318,6 +344,8 @@ function runJsSnippetRaw(code: string, context: Record<string, any>, timeout = 1
     console: { log: () => undefined },
   };
   const body = unwrapJsRule(code);
+  const rawLib = typeof context.source?.jsLib === 'string' ? context.source.jsLib.trim() : '';
+  const libPrefix = rawLib ? `\n${rawLib}\n` : '';
   const runAttempt = (wrapper: string): any => {
     try {
       const script = new vm.Script(wrapper);
@@ -331,18 +359,18 @@ function runJsSnippetRaw(code: string, context: Record<string, any>, timeout = 1
     return undefined;
   };
   // 1) 整段脚本，脚本自己 return
-  let value = runAttempt(`(function(){ ${body}\n})()`);
+  let value = runAttempt(`(function(){${libPrefix} ${body}\n})()`);
   if (value !== undefined) return value;
   // 2) 脚本通过 res 返回（部分源的约定）
-  value = runAttempt(`(function(){ ${body}\n; if (typeof res !== 'undefined') return res; return ''; })()`);
+  value = runAttempt(`(function(){${libPrefix} ${body}\n; if (typeof res !== 'undefined') return res; return ''; })()`);
   if (value !== undefined) return value;
   // 3) 整段就是一个表达式（例如 header 的 @js:JSON.stringify({...})）
-  value = runAttempt(`(function(){ return (${body.replace(/;\s*$/, '')}); })()`);
+  value = runAttempt(`(function(){${libPrefix} return (${body.replace(/;\s*$/, '')}); })()`);
   if (value !== undefined) return value;
   // 4) 多语句脚本且最后一条语句是表达式：Rhino/legado 会用它的值作为结果
   const tail = body.match(/(?:^|[;\n])\s*((?!(?:var|let|const|return|if|for|while|function|throw|switch|try|new|do|else|break|continue)\b)[^\n;]+?)\s*;?\s*$/);
   if (tail) {
-    value = runAttempt(`(function(){ ${body}\n; return (${tail[1]}); })()`);
+    value = runAttempt(`(function(){${libPrefix} ${body}\n; return (${tail[1]}); })()`);
     if (value !== undefined) return value;
   }
   return '';
@@ -379,14 +407,33 @@ function buildUrlFromTemplate(template: string, source: BookSource, keyword?: st
     raw = evaluated || raw;
     if (/,(\s*)\{/.test(raw)) return raw;
   }
-  raw = renderTemplateExpressions(raw, keyword || '', page);
-  raw = raw
-    .replace(/\{searchTerms\}/g, encodeRuleParam(keyword || ''))
-    .replace(/\{key\}/g, encodeRuleParam(keyword || ''))
-    .replace(/\{keyword\}/g, encodeRuleParam(keyword || ''))
+  // 分开 URL 与选项对象：charset 决定 {{key}} 用 GBK 还是 UTF-8 编码；
+  // 选项对象（body 里的 {{key}} 也要替换）先解码成明文再一起渲染，最后交给 splitUrlOptions。
+  const optionMatch = raw.match(/^(.*?)(,\s*(?:\{|%7[Bb])[\s\S]*)$/);
+  const urlPart = optionMatch ? optionMatch[1] : raw;
+  let optionPart = optionMatch ? optionMatch[2].replace(/^,\s*/, '').trim() : '';
+  if (optionPart.startsWith('%7B') || optionPart.startsWith('%7b')) {
+    try {
+      optionPart = decodeURIComponent(optionPart);
+    } catch {
+      // 保持原样
+    }
+  }
+  let charset = '';
+  if (optionPart) {
+    const decodedOptions = parseLooseOptions(optionPart);
+    charset = typeof decodedOptions?.charset === 'string' ? decodedOptions.charset : '';
+  }
+  const encodeParam = (value: string) => encodeRuleParamByCharset(value, charset);
+  let rendered = renderTemplateExpressions(urlPart, keyword || '', page, encodeParam);
+  if (optionPart) rendered = renderTemplateExpressions(`${rendered},${optionPart}`, keyword || '', page, encodeParam);
+  rendered = rendered
+    .replace(/\{searchTerms\}/g, encodeParam(keyword || ''))
+    .replace(/\{key\}/g, encodeParam(keyword || ''))
+    .replace(/\{keyword\}/g, encodeParam(keyword || ''))
     .replace(/\{page\}/g, String(page))
     .replace(/\{pageIndex\}/g, String(page));
-  return normalizeUrl(base, raw);
+  return normalizeUrl(base, rendered);
 }
 
 function stripRuleJsBlocks(rule?: string) {
@@ -1223,35 +1270,50 @@ function wait(ms: number) {
 
 function splitUrlOptions(input: string): RequestOptions {
   const raw = input.trim();
-  const comma = raw.indexOf(',');
-  if (comma <= 0) return { url: raw };
-  const candidate = raw.slice(comma + 1).trim();
-  if (!candidate.startsWith('{')) return { url: raw };
-  try {
-    const options = JSON.parse(candidate);
-    return {
-      url: raw.slice(0, comma).trim(),
-      method: options.method,
-      body: options.body,
-      headers: options.headers && typeof options.headers === 'object' ? options.headers : undefined,
-      charset: options.charset,
-      retry: Number.isFinite(Number(options.retry)) ? Number(options.retry) : undefined,
-    };
-  } catch {
+  // 选项对象可能出现在第一个逗号之后（searchUrl 形如 "url,{...}"），
+  // 也可能被之前的 URL 规范化编码成 "url,%7B...%7D"，两种都要认。
+  const match = raw.match(/^(.*?),\s*(\{|%7[Bb])/);
+  if (!match) return { url: raw };
+  const urlPart = match[1].trim();
+  let candidate = raw.slice(match[0].length - match[2].length).trim();
+  if (candidate.startsWith('%7B') || candidate.startsWith('%7b')) {
     try {
-      const options = JSON.parse(candidate.replace(/'/g, '"'));
-      return {
-        url: raw.slice(0, comma).trim(),
-        method: options.method,
-        body: options.body,
-        headers: options.headers && typeof options.headers === 'object' ? options.headers : undefined,
-        charset: options.charset,
-        retry: Number.isFinite(Number(options.retry)) ? Number(options.retry) : undefined,
-      };
+      candidate = decodeURIComponent(candidate);
     } catch {
-      return { url: raw.slice(0, comma).trim() };
+      return { url: urlPart };
     }
   }
+  const options = parseLooseOptions(candidate);
+  if (!options) return { url: urlPart };
+  return {
+    url: urlPart,
+    method: typeof options.method === 'string' ? options.method : undefined,
+    body: typeof options.body === 'string' ? options.body : (options.body && typeof options.body === 'object' ? JSON.stringify(options.body) : undefined),
+    headers: options.headers && typeof options.headers === 'object' ? options.headers as Record<string, string> : undefined,
+    charset: typeof options.charset === 'string' ? options.charset : undefined,
+    retry: Number.isFinite(Number(options.retry)) ? Number(options.retry) : undefined,
+  };
+}
+
+function parseLooseOptions(candidate: string): any | null {
+  if (!candidate.startsWith('{')) return null;
+  try {
+    return JSON.parse(candidate);
+  } catch {}
+  // Legado 书源里常见单引号 JS 对象字面量：{ 'method': 'POST', 'body': 'keyword={{key}}' }
+  const quotedKeys = candidate.replace(/([{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)\s*:/g, '$1"$2":');
+  try {
+    return JSON.parse(quotedKeys.replace(/'/g, '"'));
+  } catch {}
+  const pickString = (key: string) => {
+    const m = candidate.match(new RegExp(`["']?${key}["']?\\s*:\\s*(["'])([\\s\\S]*?)\\1`));
+    return m ? m[2] : undefined;
+  };
+  const method = pickString('method');
+  const body = pickString('body');
+  const charset = pickString('charset');
+  if (method || body || charset) return { method, body, charset };
+  return null;
 }
 
 function getCookieHeader(sourceId: string) {
@@ -1273,18 +1335,61 @@ function mergeSetCookie(sourceId: string, setCookie: string | null) {
   cookieJar.set(sourceId, Array.from(current.entries()).map(([key, value]) => `${key}=${value}`).join('; '));
 }
 
-async function fetchText(source: BookSource, url: string): Promise<string> {
+function isGbkCharset(charset?: string) {
+  return /gbk|gb2312|gb18030/i.test(charset || '');
+}
+
+// 中文站点（如 23hh.la）的搜索接口按站点编码解析表单，直接发 UTF-8 的 %E6.. 会搜不到东西。
+// 把 body 里已经 percent-encode 的 UTF-8 参数还原成文本，再按 GBK 编码回 percent 形式。
+function encodeBodyForCharset(body: string | undefined, charset?: string): string | undefined {
+  if (!body || !isGbkCharset(charset)) return body;
+  const jsonLike = body.trim().startsWith('{');
+  if (jsonLike) return body;
+  return body.replace(/(%[0-9A-Fa-f]{2}|[^%&=+])+/g, (segment) => {
+    if (!/%[0-9A-Fa-f]{2}/.test(segment)) return segment;
+    try {
+      const decoded = decodeURIComponent(segment);
+      return iconv.encode(decoded, 'gb18030').toString('binary').replace(/[\s\S]/g, (ch) => {
+        const code = ch.charCodeAt(0);
+        return code < 0x80 && /[A-Za-z0-9\-_.~]/.test(ch)
+          ? ch
+          : `%${code.toString(16).toUpperCase().padStart(2, '0')}`;
+      });
+    } catch {
+      return segment;
+    }
+  });
+}
+
+function decodeResponseBuffer(buffer: ArrayBuffer, charset?: string): string {
+  if (isGbkCharset(charset)) {
+    try {
+      return iconv.decode(Buffer.from(buffer), 'gb18030');
+    } catch {
+      // fall through to TextDecoder
+    }
+  }
+  try {
+    return new TextDecoder(charset || 'utf-8').decode(buffer);
+  } catch {
+    return new TextDecoder('utf-8').decode(buffer);
+  }
+}
+
+async function fetchText(source: BookSource, url: string, fetchOptions?: { retry?: number }): Promise<string> {
   if (!url?.trim()) throw new Error('书源请求地址为空');
   const request = splitUrlOptions(url);
   const safe = await validateProxyUrlServerSide(request.url);
   if (!safe) throw new Error(`书源地址未通过安全校验: ${request.url}`);
-  const cacheKey = `text|${source.id}|${request.method || 'GET'}|${request.url}|${request.body || ''}`;
+  const body = encodeBodyForCharset(request.body, request.charset);
+  const cacheKey = `text|${source.id}|${request.method || 'GET'}|${request.url}|${body || ''}|${request.charset || ''}`;
   const cached = textCache.get(cacheKey);
   const { cacheTTL } = await resolveLegadoConfig();
   if (cached && cached.expiresAt > Date.now()) return cached.data;
 
   let lastError: unknown;
-  const maxAttempts = Math.max(1, (request.retry ?? 2) + 1);
+  const retryCount = fetchOptions?.retry ?? request.retry ?? 2;
+  const maxAttempts = Math.max(1, retryCount + 1);
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
@@ -1295,11 +1400,14 @@ async function fetchText(source: BookSource, url: string): Promise<string> {
       };
       const cookie = getCookieHeader(source.id);
       if (source.legado?.enabledCookieJar && cookie) headers.Cookie = cookie;
-      const method = (request.method || (request.body ? 'POST' : 'GET')).toUpperCase();
+      const method = (request.method || (body ? 'POST' : 'GET')).toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && body && !headers['Content-Type'] && !headers['content-type']) {
+        headers['Content-Type'] = body.trim().startsWith('{') ? 'application/json' : 'application/x-www-form-urlencoded';
+      }
       const response = await fetch(request.url, {
         method,
         headers,
-        body: method === 'GET' || method === 'HEAD' ? undefined : request.body,
+        body: method === 'GET' || method === 'HEAD' ? undefined : body,
         signal: controller.signal,
         cache: 'no-store',
       });
@@ -1310,13 +1418,7 @@ async function fetchText(source: BookSource, url: string): Promise<string> {
       const buffer = await response.arrayBuffer();
       const contentType = response.headers.get('content-type') || '';
       const charset = request.charset || contentType.match(/charset=([^;]+)/i)?.[1]?.trim().replace(/^['"]|['"]$/g, '');
-      const decoderName = /gbk|gb2312|gb18030/i.test(charset || '') ? 'gb18030' : (charset || 'utf-8');
-      let text: string;
-      try {
-        text = new TextDecoder(decoderName).decode(buffer);
-      } catch {
-        text = new TextDecoder('utf-8').decode(buffer);
-      }
+      const text = decodeResponseBuffer(buffer, charset);
       if (text.length > MAX_TEXT_BYTES) throw new Error('响应内容过大');
       textCache.set(cacheKey, { data: text, expiresAt: Date.now() + cacheTTL });
       return text;
@@ -1484,11 +1586,11 @@ export class LegadoClient {
     const seen = new Set<string>();
     for (let page = 1; page <= DEFAULT_LEGADO_SEARCH_PAGES; page += 1) {
       const targetUrl = buildUrlFromTemplate(rule.searchUrl, source, q, page);
-      const html = await fetchText(source, targetUrl);
+      // 搜索场景不重试：Workers 单次调用只有 50 个 subrequest，多源并发时重试次数会直接打爆配额。
+      const html = await fetchText(source, targetUrl, { retry: 0 });
       applyRuleJsBlocks(html, rule.ruleSearch.bookList);
-      if (page === 1 && rule.ruleSearch.checkKeyWord && !html.includes(rule.ruleSearch.checkKeyWord) && !html.includes(q)) {
-        throw new Error('搜索结果校验失败');
-      }
+      const checkFailed = page === 1 && !!rule.ruleSearch.checkKeyWord && !html.includes(rule.ruleSearch.checkKeyWord) && !html.includes(q);
+      if (checkFailed) throw new Error('搜索结果校验失败');
       let pageCount = 0;
       const json = parseJsonMaybe(html);
       const searchBookListRule = stripRuleJsBlocks(rule.ruleSearch.bookList);
@@ -1569,14 +1671,19 @@ export class LegadoClient {
     const sources = await this.getSearchSources(sourceId);
     const results: BookListItem[] = [];
     const failedSources: BookSearchFailure[] = [];
-    await Promise.all(sources.map(async (source) => {
-      try {
-        const sourceResult = await this.searchBooksSource(q, source);
-        results.push(...sourceResult.results);
-      } catch (error) {
-        failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < sources.length) {
+        const source = sources[cursor++];
+        try {
+          const sourceResult = await this.searchBooksSource(q, source);
+          results.push(...sourceResult.results);
+        } catch (error) {
+          failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+        }
       }
-    }));
+    };
+    await Promise.all(Array.from({ length: Math.min(4, sources.length) }, () => worker()));
     return { results, failedSources };
   }
 

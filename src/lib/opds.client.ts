@@ -492,7 +492,14 @@ export class OPDSClient {
     const targetUrl = await resolveSearchTargetUrl(source, q);
     if (!targetUrl) throw new Error('未配置可用的搜索地址');
     const feed = await getFeed(source, targetUrl);
-    return { source, results: feed.entries.map((entry) => mapEntryToItem(source, entry)) };
+    // Gutenberg 等 OPDS 服务在无结果时会返回一条标题为 “No records found.” 的占位 entry，要滤掉。
+    const entries = feed.entries.filter((entry) => {
+      const title = (entry.title || '').trim().toLowerCase();
+      if (!title) return false;
+      if (/^no (records|results) found\.?$/.test(title)) return false;
+      return true;
+    });
+    return { source, results: entries.map((entry) => mapEntryToItem(source, entry)) };
   }
 
   async searchBooks(q: string, sourceId?: string): Promise<BookSearchResult> {
@@ -500,14 +507,19 @@ export class OPDSClient {
     const results: BookListItem[] = [];
     const failedSources: BookSearchFailure[] = [];
 
-    await Promise.all(sources.map(async (source) => {
-      try {
-        const sourceResult = await this.searchBooksSource(q, source);
-        results.push(...sourceResult.results);
-      } catch (error) {
-        failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < sources.length) {
+        const source = sources[cursor++];
+        try {
+          const sourceResult = await this.searchBooksSource(q, source);
+          results.push(...sourceResult.results);
+        } catch (error) {
+          failedSources.push({ sourceId: source.id, sourceName: source.name, error: (error as Error).message });
+        }
       }
-    }));
+    };
+    await Promise.all(Array.from({ length: Math.min(4, sources.length) }, () => worker()));
 
     return { results, failedSources };
   }
