@@ -39,27 +39,39 @@ export async function GET(request: Request) {
     }
 
     const contentType = response.headers.get('Content-Type') || '';
+    const normalizedContentType = contentType.toLowerCase();
+    // 有些直播源把 m3u8 以 text/plain 返回，需要先读内容判断是不是播放表
+    const maybePlaylistByType =
+      normalizedContentType.includes('mpegurl') ||
+      normalizedContentType.includes('octet-stream') ||
+      normalizedContentType.includes('text/plain') ||
+      normalizedContentType === '';
     // rewrite m3u8
-    if (contentType.toLowerCase().includes('mpegurl') || contentType.toLowerCase().includes('octet-stream')) {
-      // 获取最终的响应URL（处理重定向后的URL）
-      const finalUrl = response.url;
-      const m3u8Content = await response.text();
-      responseUsed = true; // 标记 response 已被使用
-
-      // 使用最终的响应URL作为baseUrl，而不是原始的请求URL
-      const baseUrl = getBaseUrl(finalUrl);
-
-      // 重写 M3U8 内容
-      const modifiedContent = rewriteM3U8Content(m3u8Content, baseUrl, request, allowCORS);
-
+    if (maybePlaylistByType) {
+      const text = await response.text();
+      const isPlaylist = /^\s*#EXTM3U/.test(text) || text.includes('#EXTINF:');
+      if (isPlaylist) {
+        responseUsed = true; // 标记 response 已被使用
+        // 使用最终的响应URL作为baseUrl，而不是原始的请求URL
+        const baseUrl = getBaseUrl(response.url || decodedUrl);
+        // 重写 M3U8 内容
+        const modifiedContent = rewriteM3U8Content(text, baseUrl, request, allowCORS);
+        const headers = new Headers();
+        headers.set('Content-Type', 'application/vnd.apple.mpegurl');
+        headers.set('Access-Control-Allow-Origin', '*');
+        headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        headers.set('Access-Control-Allow-Headers', 'Content-Type, Range, Origin, Accept');
+        headers.set('Cache-Control', 'no-cache');
+        headers.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range');
+        return new Response(modifiedContent, { headers });
+      }
+      // 不是播放表：作为普通文本内容直接返回（此时已消费完 body）
+      responseUsed = true;
       const headers = new Headers();
-      headers.set('Content-Type', contentType);
+      headers.set('Content-Type', contentType || 'text/plain');
       headers.set('Access-Control-Allow-Origin', '*');
-      headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      headers.set('Access-Control-Allow-Headers', 'Content-Type, Range, Origin, Accept');
       headers.set('Cache-Control', 'no-cache');
-      headers.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range');
-      return new Response(modifiedContent, { headers });
+      return new Response(text, { status: 200, headers });
     }
     // just proxy
     const headers = new Headers();
@@ -70,7 +82,8 @@ export async function GET(request: Request) {
     headers.set('Cache-Control', 'no-cache');
     headers.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range');
 
-    // 直接返回视频流
+    // 直接返回视频流（流所有权交给响应，finally 里不能再 cancel）
+    responseUsed = true;
     return new Response(toWebStream(response.body), {
       status: 200,
       headers,

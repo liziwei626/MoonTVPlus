@@ -83,7 +83,8 @@ export async function GET(request: Request) {
     );
     headers.set('Cache-Control', 'no-cache');
 
-    // 直接返回视频流
+    // 直接返回视频流（流所有权交给响应，finally 里不能再 cancel）
+    responseUsed = true;
     return new Response(response.body, {
       status: 200,
       headers,
