@@ -14,6 +14,17 @@ const AD_KEYWORDS = [
 
 const AD_MARKERS = ['ad-injected', 'ppvod-ad', 'ad-inject', 'adstag', 'adv-block', 'insert-ad'];
 
+// 片头硬贴片：广告烧在正片前几秒的分段里、每段时长又和正片一致（无法从 m3u8 统计区分），
+// 只能按播放源 key 配「开头删几秒」。数值只写实测过的源，改源后重测再加。
+//   baidu ：0~7 段顶部字幕「本节目由【皇冠现金网 1802.com】…」+ 台标，16s 起是正片
+//   dzzy  ：0~4 段「2026世界杯官方指定投注网站【皇冠现金网 992026.com】」，15s 起是正片
+//   wujin ：0~9 段底部「本片由 txh559.com 千万广告费赞助 主营：足球 篮球 棋牌…」，20s 起是正片
+const HEAD_AD_SECONDS: Record<string, number> = {
+  baidu: 16,
+  dzzy: 15,
+  wujin: 19,
+};
+
 function isAdUrl(u: string): boolean {
   if (!u) return false;
   const lu = u.toLowerCase();
@@ -71,7 +82,7 @@ interface Signature {
   cueShare: number;
 }
 
-export function filterAdsFromM3U8Smart(_type: string, m3u8Content: string): string {
+export function filterAdsFromM3U8Smart(type: string, m3u8Content: string): string {
   if (!m3u8Content) return '';
 
   const lines = m3u8Content.split('\n');
@@ -150,9 +161,121 @@ export function filterAdsFromM3U8Smart(_type: string, m3u8Content: string): stri
   blocks.push(cur);
   if (segmentsTotal === 0) return m3u8Content;
 
-  // 1) 标记块整块丢弃（不删最大块，防误判正片）
+  // 全局段时长中位数（用于识别时长异常的片头贴片广告）
+  const allDurs: number[] = [];
+  for (const b of blocks) for (const s of b.segs) if (s.dur > 0) allDurs.push(s.dur);
+  allDurs.sort((a, b) => a - b);
+  const med = allDurs.length ? allDurs[allDurs.length >> 1] : 0;
+
   let maxN = 0;
   for (const b of blocks) if (b.segs.length > maxN) maxN = b.segs.length;
+  let dominantIdx = 0;
+  for (let b2 = 1; b2 < blocks.length; b2++) {
+    if (blocks[b2].segs.length > blocks[dominantIdx].segs.length) dominantIdx = b2;
+  }
+
+  const softDrops: Seg[] = [];
+
+  // 0) 片头贴片广告：播放列表开头连续若干段时长远大于中位时长
+  //    （例如红牛族 10.42s + 5.96s，而正片段中位 2.25s），且播放列表基本没有断点（<=2 块）
+  //    → 判为片头贴片，删掉开头这几段（广告在分段内部，断点块规则识别不到）。
+  const nonEmptyCount = blocks.reduce((a, b) => a + (b.segs.length > 0 ? 1 : 0), 0);
+  const firstBlock = blocks.find((b) => b.segs.length > 0);
+  if (firstBlock && med > 0 && nonEmptyCount <= 2) {
+    const fsegs = firstBlock.segs;
+    if (fsegs.length >= 4 && fsegs[0].dur >= Math.max(6, med * 2.2)) {
+      let k = 0;
+      while (k < fsegs.length - 1 && fsegs[k].dur >= med * 1.8) k++;
+      if (k >= 1 && k <= Math.max(3, Math.floor(fsegs.length * 0.1))) {
+        for (let x = 0; x < k; x++) {
+          if (!fsegs[x].drop) {
+            fsegs[x].drop = true;
+            softDrops.push(fsegs[x]);
+          }
+        }
+      }
+    }
+  }
+
+  // 0b) 稀疏小断点广告块：整表以单个主块为主（>=50% 段数），零星（<=3 块）且很小
+  //     （<=6 段、总时长 <=30s、段数占比 <=10%）的断点块是广告插播
+  //     （如优质/非凡资源的 4~5 段 098098/701701 广告块）。
+  //     断点很多的小块（西瓜/电影天堂/如意等把正片切碎）不满足 <=3 块，不会被误删。
+  const smallBlocks: Block[] = [];
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const blk = blocks[bi];
+    if (bi === dominantIdx || blk.segs.length === 0 || blk.marker) continue;
+    if (blk.segs.length > 6) continue;
+    let sum = 0;
+    for (const s of blk.segs) sum += s.dur;
+    if (sum <= 30) smallBlocks.push(blk);
+  }
+  let smallSegN = 0;
+  for (const b of smallBlocks) smallSegN += b.segs.length;
+  if (
+    smallBlocks.length > 0 &&
+    smallBlocks.length <= 3 &&
+    smallSegN <= segmentsTotal * 0.1 &&
+    blocks[dominantIdx].segs.length >= segmentsTotal * 0.5
+  ) {
+    for (const blk of smallBlocks) {
+      for (const s of blk.segs) {
+        if (!s.drop) {
+          s.drop = true;
+          softDrops.push(s);
+        }
+      }
+    }
+  }
+
+  // 0c) 片头硬贴片（按源配置，按秒累计）：广告烧在开头几秒画面里、段时长与正片一致，
+  //     统计上分不出来，只能按实测秒数吃掉开头累计时长（跨集段长略变也能对得上）。
+  const headSec = HEAD_AD_SECONDS[type] || 0;
+  if (headSec > 0) {
+    let acc = 0;
+    for (const blk of blocks) {
+      for (const s of blk.segs) {
+        if (acc >= headSec) break;
+        if (!s.drop) {
+          s.drop = true;
+          softDrops.push(s);
+        }
+        acc += s.dur;
+      }
+      if (acc >= headSec) break;
+    }
+  }
+
+  // 0d) 跨断点连片广告：正常切片一块 >=5 段；若某块 <4 段且紧邻块也 <4 段、
+  //     两块合计 5 段左右，是「广告被切到两个小断点块」（西瓜/电影天堂实测：
+  //     blk 3 段 + blk 2 段 = 5 段 20s 的 澳门新葡京 818818.com / 884466.com 广告）。
+  //     只收「小块后面紧跟另一小块」这一种组合，正常 5/10/15/20 段的正片块不受影响。
+  for (let bi = 1; bi < blocks.length - 1; bi++) {
+    const curB = blocks[bi];
+    const nextB = blocks[bi + 1];
+    if (curB.marker) continue;
+    if (curB.segs.length === 0 || curB.segs.length >= 4) continue;
+    if (nextB.segs.length === 0 || nextB.segs.length >= 4) continue;
+    const pairN = curB.segs.length + nextB.segs.length;
+    if (pairN < 4 || pairN > 6) continue;
+    // 必须整表有大量常规块（>=8 块），排除 3 块结构的普通源
+    if (blocks.length < 8) continue;
+    for (const s of curB.segs) {
+      if (!s.drop) {
+        s.drop = true;
+        softDrops.push(s);
+      }
+    }
+    for (const s of nextB.segs) {
+      if (!s.drop) {
+        s.drop = true;
+        softDrops.push(s);
+      }
+    }
+    bi++; // 跳过已配对的下一块
+  }
+
+  // 1) 标记块整块丢弃（不删最大块，防误判正片）
   for (const blk of blocks) {
     if (!blk.marker) continue;
     if (blk.segs.length >= maxN && blocks.length > 1) continue;
@@ -210,13 +333,8 @@ export function filterAdsFromM3U8Smart(_type: string, m3u8Content: string): stri
     };
   });
 
-  let dominantIdx = 0;
-  for (let b2 = 1; b2 < blocks.length; b2++) {
-    if (blocks[b2].segs.length > blocks[dominantIdx].segs.length) dominantIdx = b2;
-  }
   const dom = signatures[dominantIdx];
   const dropLimit = Math.max(4, Math.floor(segmentsTotal * 0.35));
-  const softDrops: Seg[] = [];
 
   for (let b3 = 0; b3 < blocks.length; b3++) {
     const blk = blocks[b3];
