@@ -63,6 +63,8 @@ export default function WebLivePage() {
   const [isWebLiveEnabled, setIsWebLiveEnabled] = useState<boolean | null>(null);
   const [librariesLoaded, setLibrariesLoaded] = useState(false);
   const hasAutoLoadedRef = useRef(false); // 防止重复自动加载
+  // 当前直播间所有可用 CDN 线路（接口返回，播放失败时自动换线）
+  const webLiveLinesRef = useRef<Array<{ url: string; cdn?: string }>>([]);
 
   // 观影室同步功能
   const webLiveSync = useWebLiveSync({
@@ -170,7 +172,28 @@ export default function WebLivePage() {
 
   function m3u8Loader(video: HTMLVideoElement, url: string) {
     if (!Hls) return;
-    const hls = new Hls({ debug: false, enableWorker: true, lowLatencyMode: true });
+    const hls = new Hls({
+      debug: false,
+      enableWorker: true,
+      lowLatencyMode: true,
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 5,
+      maxBufferLength: 10,
+      backBufferLength: 10,
+      manifestLoadingMaxRetry: 1,
+      fragLoadingMaxRetry: 2,
+      levelLoadingMaxRetry: 1,
+    });
+    hls.on(Hls.Events.ERROR, (_e: any, data: any) => {
+      if (!data?.fatal) return;
+      try {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else hls.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
     hls.loadSource(url);
     hls.attachMedia(video);
     (video as any).hls = hls;
@@ -178,10 +201,40 @@ export default function WebLivePage() {
 
   function flvLoader(video: HTMLVideoElement, url: string) {
     if (!flvjs) return;
-    const flvPlayer = flvjs.createPlayer({ type: 'flv', url, isLive: true });
+    const flvPlayer = flvjs.createPlayer(
+      {
+        type: 'flv',
+        url,
+        isLive: true,
+        hasAudio: true,
+        cors: true,
+      },
+      {
+        enableWorker: true,
+        enableStashBuffer: false,
+        stashInitialSize: 128,
+        lazyLoad: false,
+        autoCleanupSourceBuffer: true,
+        autoCleanupMaxBackwardDuration: 12,
+        autoCleanupMinBackwardDuration: 6,
+      }
+    );
     flvPlayer.attachMediaElement(video);
+    let retried = false;
     flvPlayer.on(flvjs.Events.ERROR, (errorType: string, errorDetail: string) => {
       console.error('FLV.js error:', errorType, errorDetail);
+      // 换备用线路重试一次（虎牙多 CDN 时）
+      if (!retried && webLiveLinesRef.current.length > 1) {
+        retried = true;
+        const alt = webLiveLinesRef.current.find(
+          (l) => `/api/web-live/proxy/proxy.flv?url=${encodeURIComponent(l.url)}` !== url
+        );
+        if (alt) {
+          cleanupPlayer();
+          setVideoUrl(`/api/web-live/proxy/proxy.flv?url=${encodeURIComponent(alt.url)}`);
+          return;
+        }
+      }
       setErrorMessage(`播放失败: ${errorType} - ${errorDetail}`);
       setVideoUrl('');
     });
@@ -298,6 +351,7 @@ export default function WebLivePage() {
       const res = await fetch(`/api/web-live/stream?platform=${source.platform}&roomId=${source.roomId}`);
       if (res.ok) {
         const data = await res.json();
+        webLiveLinesRef.current = Array.isArray(data.lines) ? data.lines : [];
 
         // 等待 DOM 渲染完成后再设置 videoUrl
         const waitForDom = () => {

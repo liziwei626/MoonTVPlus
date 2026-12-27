@@ -27,16 +27,28 @@ function getAntiCode(oldAntiCode: string, streamName: string): string {
 }
 
 async function getBilibiliStream(roomId: string) {
+  // B 站 API 会按客户端指纹拦请求：少了完整的浏览器 UA + Accept + Referer，
+  // 从 Cloudflare Worker 出网会被判 412（返回 HTML 而不是 JSON）。
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Origin': 'https://live.bilibili.com',
     'Referer': 'https://live.bilibili.com/'
   };
 
+  const fetchJson = async (url: string) => {
+    const res = await fetch(url, { headers });
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as any;
+    } catch {
+      throw new Error(`B站接口返回非 JSON（HTTP ${res.status}）`);
+    }
+  };
+
   // 获取房间初始化信息
-  const roomInitRes = await fetch(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomId}`, {
-    headers
-  });
-  const roomInitData = await roomInitRes.json();
+  const roomInitData = await fetchJson(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomId}`);
 
   if (roomInitData.code !== 0) {
     throw new Error(roomInitData.message || '获取房间信息失败');
@@ -54,10 +66,7 @@ async function getBilibiliStream(roomId: string) {
   // 获取主播信息
   let ownerName = '';
   try {
-    const userRes = await fetch(`https://api.live.bilibili.com/live_user/v1/Master/info?uid=${uid}`, {
-      headers
-    });
-    const userData = await userRes.json();
+    const userData = await fetchJson(`https://api.live.bilibili.com/live_user/v1/Master/info?uid=${uid}`);
     if (userData.code === 0) {
       ownerName = userData.data?.info?.uname || '';
     }
@@ -68,10 +77,7 @@ async function getBilibiliStream(roomId: string) {
   // 获取房间详细信息（包含标题）
   let title = '';
   try {
-    const roomInfoRes = await fetch(`https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${realRoomId}`, {
-      headers
-    });
-    const roomInfoData = await roomInfoRes.json();
+    const roomInfoData = await fetchJson(`https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${realRoomId}`);
     if (roomInfoData.code === 0) {
       title = roomInfoData.data?.title || '';
     }
@@ -79,56 +85,51 @@ async function getBilibiliStream(roomId: string) {
     console.warn('获取房间标题失败:', err);
   }
 
-  // 获取播放地址 (原画质量 qn=10000)
-  const playInfoRes = await fetch(
-    `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${realRoomId}&protocol=0,1&format=0,1,2&codec=0,1&qn=10000&platform=web&ptype=8`,
-    { headers }
-  );
-  const playInfoData = await playInfoRes.json();
-
-  if (playInfoData.code !== 0) {
-    throw new Error(playInfoData.message || '获取播放信息失败');
-  }
-
-  const playurl = playInfoData.data?.playurl_info?.playurl;
-  if (!playurl) {
-    throw new Error('未找到播放地址');
-  }
-
-  // 提取m3u8地址
+  // 播放地址：优先原画 qn=10000，取不到就依次降级 10002(4K)/10004(原画)+其他协议
+  const candidates = [10000, 10002, 10004, 400, 250, 150];
   let m3u8Url = '';
-  const streamList = playurl.stream || [];
-
-  for (const stream of streamList) {
-    const formatList = stream.format || [];
-    for (const fmt of formatList) {
-      if (fmt.format_name === 'ts') {
-        const codecList = fmt.codec || [];
-        for (const codec of codecList) {
-          const urlInfoList = codec.url_info || [];
-          const baseUrl = codec.base_url || '';
-
-          if (urlInfoList.length > 0 && baseUrl) {
-            const host = urlInfoList[0].host || '';
-            const extra = urlInfoList[0].extra || '';
-            m3u8Url = `${host}${baseUrl}${extra}`;
-            break;
+  for (const qn of candidates) {
+    try {
+      const playInfoData = await fetchJson(
+        `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${realRoomId}&protocol=0,1&format=0,1,2&codec=0,1&qn=${qn}&platform=web&ptype=8`
+      );
+      if (playInfoData.code !== 0) continue;
+      const playurl = playInfoData.data?.playurl_info?.playurl;
+      const streamList = playurl?.stream || [];
+      for (const stream of streamList) {
+        // 优先 m3u8（format_name=ts），也接受 flv（format_name=flv）
+        for (const wantFormat of ['ts', 'flv']) {
+          for (const fmt of stream.format || []) {
+            if (fmt.format_name !== wantFormat) continue;
+            for (const codec of fmt.codec || []) {
+              const urlInfoList = codec.url_info || [];
+              const baseUrl = codec.base_url || '';
+              if (urlInfoList.length > 0 && baseUrl) {
+                m3u8Url = `${urlInfoList[0].host || ''}${baseUrl}${urlInfoList[0].extra || ''}`;
+                break;
+              }
+            }
+            if (m3u8Url) break;
           }
+          if (m3u8Url) break;
         }
         if (m3u8Url) break;
       }
+      if (m3u8Url) break;
+    } catch (err) {
+      console.warn('获取播放信息失败 qn=' + qn + ':', err);
     }
-    if (m3u8Url) break;
   }
 
   if (!m3u8Url) {
-    throw new Error('未找到m3u8地址');
+    throw new Error('未找到播放地址');
   }
 
   return {
     url: m3u8Url,
     name: ownerName,
-    title: title
+    title: title,
+    isFlv: /\.flv(\?|$)/i.test(m3u8Url)
   };
 }
 
@@ -158,8 +159,20 @@ async function getDouyinStream(roomId: string) {
 
   const apiUrl = `https://live.douyin.com/webcast/room/web/enter/?${params.toString()}`;
 
-  const response = await fetch(apiUrl, { headers });
-  const jsonData = await response.json();
+  const response = await fetch(apiUrl, {
+    headers: {
+      ...headers,
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9'
+    }
+  });
+  const text = await response.text();
+  let jsonData: any;
+  try {
+    jsonData = JSON.parse(text);
+  } catch {
+    throw new Error(`抖音接口返回非 JSON（HTTP ${response.status}），可能被风控拦截`);
+  }
 
   if (!jsonData.data || !jsonData.data.data) {
     throw new Error('获取直播间信息失败');
@@ -219,12 +232,19 @@ export async function GET(request: NextRequest) {
     }
 
     if (platform === 'huya') {
+      // 虎牙页面从 Cloudflare Worker 出网时，上游会返回「URL 二次编码」的 HTML
+      // （内容全是 %2522... 形式），直接把整个 HTML decode 一次再匹配 stream JSON。
       const res = await fetch(`https://www.huya.com/${roomId}`, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
         }
       });
-      const html = await res.text();
+      const rawHtml = await res.text();
+      const html = rawHtml.includes('gameStreamInfoList') && rawHtml.includes('stream:')
+        ? rawHtml
+        : decodeURIComponent(rawHtml);
 
       const match = html.match(/stream:\s*(\{"data".*?),"iWebDefaultBitRate"/);
       if (!match) {
@@ -233,20 +253,45 @@ export async function GET(request: NextRequest) {
 
       const jsonData = JSON.parse(match[1] + '}');
       const gameLiveInfo = jsonData.data?.[0]?.gameLiveInfo;
-      const streamInfo = jsonData.data?.[0]?.gameStreamInfoList?.[0];
+      const streamList: any[] = jsonData.data?.[0]?.gameStreamInfoList || [];
 
-      if (!streamInfo) {
+      if (!streamList.length) {
         return NextResponse.json({ error: '直播未开启' }, { status: 404 });
       }
 
-      const { sFlvUrl, sStreamName, sFlvUrlSuffix, sFlvAntiCode } = streamInfo;
-      const newAntiCode = getAntiCode(sFlvAntiCode, sStreamName);
-      const streamUrl = `${sFlvUrl}/${sStreamName}.${sFlvUrlSuffix}?${newAntiCode}`;
+      // 多个 CDN 线路里挑一条（优先 pre 类高码率线路，其次按列表顺序），
+      // 同时返回全部线路，播放端失败可以换线。
+      const pickStream = (s: any) => {
+        const { sFlvUrl, sStreamName, sFlvUrlSuffix, sFlvAntiCode } = s;
+        const newAntiCode = getAntiCode(sFlvAntiCode, sStreamName);
+        return {
+          flv: `${sFlvUrl}/${sStreamName}.${sFlvUrlSuffix}?${newAntiCode}`,
+          cdn: s.sCdnType || ''
+        };
+      };
+      const preferred =
+        streamList.find((s) => /^(HW|TX|AL|WS)/.test(String(s.sCdnType || ''))) ||
+        streamList[0];
+      const { flv: streamUrl } = pickStream(preferred);
       const proxyUrl = `/api/web-live/proxy/proxy.flv?url=${encodeURIComponent(streamUrl)}`;
+
+      // 返回所有 CDN 线路（去重），供播放端自动换线重试
+      const lines = streamList
+        .map((s) => {
+          try {
+            const { flv, cdn } = pickStream(s);
+            return { url: flv, cdn };
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is { url: string; cdn: string } => !!x && !!x.url)
+        .slice(0, 4);
 
       return NextResponse.json({
         url: proxyUrl,
         originalUrl: streamUrl,
+        lines,
         name: gameLiveInfo?.nick || '',
         title: gameLiveInfo?.introduction || ''
       });
@@ -254,7 +299,9 @@ export async function GET(request: NextRequest) {
 
     if (platform === 'bilibili') {
       const streamData = await getBilibiliStream(roomId);
-      const proxyUrl = `/api/web-live/proxy/proxy.m3u8?url=${encodeURIComponent(streamData.url)}`;
+      const proxyUrl = streamData.isFlv
+        ? `/api/web-live/proxy/proxy.flv?url=${encodeURIComponent(streamData.url)}`
+        : `/api/web-live/proxy/proxy.m3u8?url=${encodeURIComponent(streamData.url)}`;
 
       return NextResponse.json({
         url: proxyUrl,

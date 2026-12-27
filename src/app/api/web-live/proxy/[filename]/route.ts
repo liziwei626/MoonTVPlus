@@ -24,14 +24,11 @@ function processM3u8Content(content: string, baseUrl: string): string {
       return line;
     }
 
-    // 处理相对路径
-    if (trimmedLine.startsWith('/')) {
-      // 绝对路径（相对于域名）
-      const urlObj = new URL(baseUrl);
-      return `${urlObj.protocol}//${urlObj.host}${trimmedLine}`;
-    } else {
-      // 相对路径
-      return `${baseUrl}/${trimmedLine}`;
+    // 用相对路径解析（协议相对、根路径、目录相对）
+    try {
+      return new URL(trimmedLine, `${baseUrl}/`).href;
+    } catch {
+      return `${baseUrl}/${trimmedLine.replace(/^\/+/, '')}`;
     }
   });
 
@@ -61,7 +58,8 @@ export async function GET(request: NextRequest) {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Referer': referer
-      }
+      },
+      cache: 'no-store'
     });
 
     if (!streamRes.ok) {
@@ -76,7 +74,7 @@ export async function GET(request: NextRequest) {
                    contentType.includes('application/x-mpegURL');
 
     if (isM3u8) {
-      // 读取m3u8内容
+      // 读取m3u8内容并重写为代理地址（保证分片请求也带 Referer，且能被浏览器跨域拉取）
       const content = await streamRes.text();
       const baseUrl = getBaseUrl(url);
       const processedContent = processM3u8Content(content, baseUrl);
@@ -84,20 +82,19 @@ export async function GET(request: NextRequest) {
       return new NextResponse(processedContent, {
         headers: {
           'Content-Type': 'application/vnd.apple.mpegurl',
-          'Cache-Control': 'no-cache',
+          'Cache-Control': 'no-cache, no-store',
           'Access-Control-Allow-Origin': '*'
         }
       });
     }
 
-    // 非m3u8文件，直接返回流
-    return new NextResponse(streamRes.body, {
-      headers: {
-        'Content-Type': contentType || 'application/octet-stream',
-        'Cache-Control': 'no-cache',
-        'Access-Control-Allow-Origin': '*'
-      }
-    });
+    // 非m3u8文件（FLV 直播流），直接流式透传
+    const headers = new Headers();
+    headers.set('Content-Type', contentType || 'video/x-flv');
+    headers.set('Cache-Control', 'no-cache, no-store');
+    headers.set('Access-Control-Allow-Origin', '*');
+    headers.set('Access-Control-Allow-Headers', 'Range, Content-Type');
+    return new NextResponse(streamRes.body, { status: 200, headers });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : '代理失败' },
