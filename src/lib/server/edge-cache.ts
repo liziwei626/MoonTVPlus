@@ -49,8 +49,11 @@ function scheduleWait(work: Promise<unknown>) {
   work.catch(() => {});
 }
 
+// 代码行为变化时递增版本号，让旧缓存自动失效
+const EDGE_CACHE_VERSION = 'v2';
+
 function cacheKeyFor(namespace: string, key: string): string {
-  return `https://edge-cache.internal/${namespace}/${encodeURIComponent(key)}`;
+  return `https://edge-cache.internal/${EDGE_CACHE_VERSION}/${namespace}/${encodeURIComponent(key)}`;
 }
 
 export async function withEdgeCache(

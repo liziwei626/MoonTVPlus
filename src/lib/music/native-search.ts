@@ -24,6 +24,9 @@ function formatDuration(sec: number): string | undefined {
 
 function decodeHtml(text: string): string {
   return String(text || '')
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex) =>
+      String.fromCharCode(parseInt(hex, 16))
+    )
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
@@ -78,9 +81,10 @@ function parseKuwoLooseJson(text: string): any {
 
 async function searchNetEase(q: string, page: number, limit: number): Promise<MusicV2Song[]> {
   const offset = (page - 1) * limit;
-  const url = `https://music.163.com/api/search/get/web?s=${encodeURIComponent(
+  // 旧 /api/search/get/web 会对 Cloudflare 出口返回加密串，cloudsearch/pc 正常返回 JSON
+  const url = `https://music.163.com/api/cloudsearch/pc?s=${encodeURIComponent(
     q
-  )}&type=1&offset=${offset}&total=true&limit=${limit}`;
+  )}&type=1&offset=${offset}&limit=${limit}`;
   const response = await fetch(url, {
     headers: {
       'User-Agent': UA,
@@ -266,7 +270,7 @@ const WY_HEADERS = {
 };
 
 function mapNetEaseTrack(song: any): MusicV2Song {
-  const durationSec = Math.round((song.duration || 0) / 1000);
+  const durationSec = Math.round((song.duration || song.dt || 0) / 1000);
   return normalizeSong({
     songId: `wy_${song.id}`,
     source: 'wy',
@@ -313,7 +317,7 @@ export async function fetchNativeBoardSongs(
   );
   if (!response.ok) throw new Error(`获取榜单歌曲失败: ${response.status}`);
   const data: any = await response.json();
-  const tracks: any[] = data?.playlist?.tracks || [];
+  const tracks: any[] = data?.playlist?.tracks || data?.result?.tracks || [];
   const start = Math.max(0, (page - 1) * limit);
   return {
     list: tracks.slice(start, start + limit).map(mapNetEaseTrack),
@@ -401,7 +405,7 @@ export async function fetchNativeSonglistDetail(
   );
   if (!response.ok) throw new Error(`获取歌单详情失败: ${response.status}`);
   const data: any = await response.json();
-  const playlist = data?.playlist || {};
+  const playlist = data?.playlist || data?.result || {};
   const tracks: any[] = playlist.tracks || [];
   return {
     info: {
