@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useWatchRoomContext } from '@/components/WatchRoomProvider';
+import { lxSourceRuntime } from '@/lib/music/lx-source-runtime';
 import type { MusicQueueItem, MusicSyncState } from '@/types/watch-room';
 
 interface LyricLine {
@@ -18,6 +19,31 @@ const SPECTRUM_REFERENCE_VOLUME = 10;
 const SPECTRUM_MIN_VOLUME = 5;
 const SPECTRUM_MAX_REFERENCE_VOLUME = 15;
 const SPECTRUM_IDLE_LEVEL = 0.04;
+
+async function resolveStreamUrl(song: MusicQueueItem, quality: string) {
+  try {
+    const resolved = await lxSourceRuntime.resolveMusicUrl(
+      {
+        id: song.id,
+        name: song.name,
+        artist: song.artist,
+        album: song.album,
+        pic: song.pic,
+        source: song.platform,
+        songmid: song.songmid,
+        durationText: song.durationText,
+        duration: song.duration,
+      },
+      quality
+    );
+    if (resolved?.url) {
+      return `/api/music/proxy?url=${encodeURIComponent(resolved.url)}`;
+    }
+  } catch {
+    // 落雪源不可用时回退默认流地址
+  }
+  return buildStreamUrl(song, quality);
+}
 
 function buildStreamUrl(song: MusicQueueItem, quality: string) {
   const params = new URLSearchParams({
@@ -365,7 +391,7 @@ export default function WatchRoomMusicPage() {
     if (key !== lastSongKeyRef.current) {
       lastSongKeyRef.current = key;
       const lyricRequestId = ++lyricRequestIdRef.current;
-      audio.src = buildStreamUrl(nextState.song, nextState.quality);
+      audio.src = await resolveStreamUrl(nextState.song, nextState.quality);
       audio.load();
       setLyrics([]);
 

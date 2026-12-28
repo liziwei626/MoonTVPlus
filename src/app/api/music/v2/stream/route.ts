@@ -157,11 +157,15 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    if (!upstream.ok && upstream.status !== 206) {
-      if (upstream.status === 401 || upstream.status === 403 || upstream.status === 404) {
+    const upstreamContentType = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (
+      (!upstream.ok && upstream.status !== 206) ||
+      upstreamContentType.includes('text/html')
+    ) {
+      if (upstream.status === 401 || upstream.status === 403 || upstream.status === 404 || upstreamContentType.includes('text/html')) {
         streamUrlCache.delete(cacheKey);
       }
-      return NextResponse.json({ success: false, error: { code: 'STREAM_FAILED', message: '获取音频流失败' } }, { status: upstream.status });
+      return NextResponse.json({ success: false, error: { code: 'STREAM_FAILED', message: '获取音频流失败' } }, { status: upstreamContentType.includes('text/html') ? 502 : upstream.status });
     }
 
     const responseHeaders = new Headers();

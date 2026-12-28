@@ -272,9 +272,27 @@ export async function resolveNativeStreamUrl(
   if (!songmid) return null;
 
   if (song.source === 'wy') {
-    return `https://music.163.com/song/media/outer/url?id=${encodeURIComponent(
-      songmid
-    )}.mp3`;
+    // 官方 outer 链接对 Cloudflare 出口会返回 HTML 反爬页，改走 enhance 接口拿真实地址；
+    // 拿不到时返回 null，由客户端落雪音源脚本解析，避免把 HTML 当音频播放。
+    try {
+      const response = await fetch(
+        `https://music.163.com/api/song/enhance/player/url?ids=%5B${encodeURIComponent(
+          songmid
+        )}%5D&br=320000`,
+        {
+          headers: { 'User-Agent': UA, Referer: 'https://music.163.com/' },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (response.ok) {
+        const data: any = await response.json();
+        const url = data?.data?.[0]?.url;
+        if (typeof url === 'string' && /^https?:\/\//.test(url)) return url;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
   }
 
   if (song.source === 'kw') {
