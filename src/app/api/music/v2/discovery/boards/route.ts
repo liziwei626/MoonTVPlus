@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { withCachedGET } from '@/lib/server/edge-cache';
 
-import { isMusicSource, lxGetJson, unwrapLxArray } from '@/lib/music-v2';
+import { getMusicV2Config, isMusicSource, lxGetJson, unwrapLxArray } from '@/lib/music-v2';
 import { fetchNativeBoards } from '@/lib/music/native-search';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
@@ -22,7 +22,8 @@ async function handleGET(request: NextRequest) {
     let list: Array<{ id?: string; bangid?: string; name: string; img?: string; updateFrequency?: string }> = [];
     const errors: string[] = [];
 
-    for (const candidate of fallbackSources) {
+    const cfg = await getMusicV2Config();
+    for (const candidate of cfg.enabled && cfg.baseUrl ? fallbackSources : []) {
       try {
         const candidatePayload = await lxGetJson<any>(
           `/api/music/leaderboard/boards?source=${candidate}`,

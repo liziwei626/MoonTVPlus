@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { withCachedGET } from '@/lib/server/edge-cache';
 
-import { isMusicSource, lxGetJson } from '@/lib/music-v2';
+import { getMusicV2Config, isMusicSource, lxGetJson } from '@/lib/music-v2';
 import { fetchNativeHotSearch } from '@/lib/music/native-search';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
@@ -44,7 +44,8 @@ async function handleGET(request: NextRequest) {
     const fallbackSources = [source, 'mg', 'kw', 'tx', 'wy', 'kg'].filter((item, index, arr) => arr.indexOf(item) === index);
     let list: HotSearchItem[] = [];
 
-    for (const candidate of fallbackSources) {
+    const cfg = await getMusicV2Config();
+    for (const candidate of cfg.enabled && cfg.baseUrl ? fallbackSources : []) {
       try {
         const payload = await lxGetJson<LxHotSearchPayload>(`/api/music/hotSearch?source=${candidate}`, 'none');
         list = normalizeHotSearchPayload(payload, candidate);

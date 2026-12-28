@@ -255,7 +255,12 @@ export async function searchNativeMusic(
   if (source === 'kw') return searchKuwo(q, page, limit);
   if (source === 'tx') return searchQQ(q);
   if (source === 'kg') return searchKugou(q, page, limit);
-  if (source === 'mg') return searchMigu(q, page, limit);
+  if (source === 'mg') {
+    const migu = await searchMigu(q, page, limit);
+    // 咪咕接口对海外/部分 Cloudflare 出口返回空数据，此时回退网易云结果（ID 带 wy 前缀仍可播放）
+    if (migu.length > 0) return migu;
+    return searchNetEase(q, page, limit);
+  }
   return [];
 }
 

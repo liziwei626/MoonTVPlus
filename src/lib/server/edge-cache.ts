@@ -50,7 +50,7 @@ function scheduleWait(work: Promise<unknown>) {
 }
 
 // 代码行为变化时递增版本号，让旧缓存自动失效
-const EDGE_CACHE_VERSION = 'v2';
+const EDGE_CACHE_VERSION = 'v3';
 
 function cacheKeyFor(namespace: string, key: string): string {
   return `https://edge-cache.internal/${EDGE_CACHE_VERSION}/${namespace}/${encodeURIComponent(key)}`;
