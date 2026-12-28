@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { extractSongmid, fetchLxLyric, MusicQuality, normalizeMusicQuality, normalizeSong, lxPostJson } from '@/lib/music-v2';
+import { extractSongmid, fetchLxLyric, MusicQuality, normalizeMusicQuality, normalizeSong } from '@/lib/music-v2';
+import { fetchNativeLyric } from '@/lib/music/native-search';
+import { resolveMusicUrlServer } from '@/lib/music/resolve-server';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
@@ -87,7 +89,15 @@ export async function POST(request: NextRequest) {
       try {
         lyric = await fetchLxLyric(song);
       } catch {
-        // ignore lyric failure
+        // lxserver 不可用时走原生歌词兜底
+      }
+      if (!lyric.lyric) {
+        try {
+          const nativeLyric = await fetchNativeLyric(song);
+          if (nativeLyric?.lyric) lyric = nativeLyric;
+        } catch {
+          // ignore lyric failure
+        }
       }
 
       cachedMeta = {
@@ -109,27 +119,14 @@ export async function POST(request: NextRequest) {
     let attempts = cachedMeta.meta.attempts || [];
 
     if (includeUrl) {
-      const urlResult = await lxPostJson<{ url?: string; type?: string; attempts?: any[]; error?: string }>(
-        '/api/music/url',
-        {
-          songInfo: {
-            id: song.songId,
-            name: song.name,
-            singer: song.artist,
-            source: song.source,
-            songmid: song.songmid || song.songId.split('_').slice(1).join('_'),
-          },
-          quality,
-        },
-        'auto'
-      );
+      const urlResult = await resolveMusicUrlServer(song, quality);
 
       if (!urlResult?.url) {
         return NextResponse.json({
           success: false,
           error: {
             code: 'MUSIC_PLAY_FAILED',
-            message: urlResult?.error || '获取播放地址失败',
+            message: '获取播放地址失败',
           },
         }, { status: 502 });
       }

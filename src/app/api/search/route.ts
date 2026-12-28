@@ -6,6 +6,7 @@ import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
 import { searchFromApi } from '@/lib/downstream';
 import { getProxyToken } from '@/lib/emby-token';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { hasFeaturePermission } from '@/lib/permissions';
 import {
   executeSavedSourceScript,
@@ -17,11 +18,11 @@ import {
   resolveTVBoxBridgeSites,
   runTVBoxBridgeSearch,
 } from '@/lib/tvbox-bridge.server';
-import { yellowWords } from '@/lib/yellow';
+import { isAdLikeTitle, yellowWords } from '@/lib/yellow';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleSearch(request: NextRequest) {
   const authInfo = getAuthInfoFromCookie(request);
   if (!authInfo || !authInfo.username) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -202,7 +203,18 @@ export async function GET(request: NextRequest) {
     })
   );
 
-  const scriptSummaries = privateOnly ? [] : await listEnabledSourceScripts();
+  // 脚本源与 TVBox 桥接源的元数据并行获取，避免串行等待
+  const [scriptSummaries, bridgeSites] = await Promise.all([
+    privateOnly ? Promise.resolve([]) : listEnabledSourceScripts(),
+    privateOnly
+      ? Promise.resolve([])
+      : resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+          (error) => {
+            console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
+            return [];
+          }
+        ),
+  ]);
   const scriptPromises = scriptSummaries.map((script) =>
     Promise.race([
       (async () => {
@@ -253,15 +265,6 @@ export async function GET(request: NextRequest) {
 
   // TVBox 桥接源：桥接一次聚合请求跑完全部站点，这里只做收集。
   // 桥接不可达时静默降级为空结果。
-  const bridgeSites = privateOnly
-    ? []
-    : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
-        (error) => {
-          console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
-          return [];
-        }
-      );
-
   const bridgePromise: Promise<any[]> =
     bridgeSites.length > 0
       ? (async () => {
@@ -315,6 +318,11 @@ export async function GET(request: NextRequest) {
       });
     }
 
+    // 过滤采集源混入的赌博/引流广告条目
+    flattenedResults = flattenedResults.filter(
+      (result) => !isAdLikeTitle(result.title)
+    );
+
     // 按权重降序排序
     flattenedResults.sort((a, b) => {
       const weightA = a.weight ?? 0;
@@ -344,4 +352,25 @@ export async function GET(request: NextRequest) {
     console.error('[Search] 搜索结果处理失败:', error);
     return NextResponse.json({ error: '搜索失败' }, { status: 500 });
   }
+}
+
+
+// 边缘缓存：同一用户、同一关键词 120 秒内直接复用聚合结果。
+// key 带上用户名，避免带私人影库/Emby 权限的结果串到其他账号。
+export async function GET(request: NextRequest) {
+  const authInfo = getAuthInfoFromCookie(request);
+  if (!authInfo || !authInfo.username) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const { searchParams } = new URL(request.url);
+  const query = (searchParams.get('q') || '').trim();
+  if (!query) return handleSearch(request);
+
+  const key = [
+    authInfo.username,
+    query,
+    searchParams.get('special') || '',
+    searchParams.get('privateOnly') || '',
+  ].join('|');
+  return withEdgeCache('search', key, 120, () => handleSearch(request));
 }

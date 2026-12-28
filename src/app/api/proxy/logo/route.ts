@@ -3,6 +3,7 @@
 import { NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 
 export const runtime = 'nodejs';
 
@@ -19,6 +20,11 @@ export async function GET(request: Request) {
   const liveSource = config.LiveConfig?.find((s: any) => s.key === source);
   const ua = liveSource?.ua || 'AptvPlayer/1.4.10';
 
+  return withEdgeCache(
+    'live-logo',
+    `${source || ''}|${imageUrl}`,
+    86400,
+    async () => {
   try {
     const decodedUrl = decodeURIComponent(imageUrl);
     const imageResponse = await fetch(decodedUrl, {
@@ -66,4 +72,7 @@ export async function GET(request: Request) {
       { status: 500 }
     );
   }
+    },
+    { maxBodyBytes: 4 * 1024 * 1024 }
+  );
 }

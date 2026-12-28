@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { isMusicSource, lxGetJson, unwrapLxArray } from '@/lib/music-v2';
+import { fetchNativeBoards } from '@/lib/music/native-search';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const source = searchParams.get('source') || 'kw';
@@ -16,7 +19,7 @@ export async function GET(request: NextRequest) {
     );
 
     let actualSource = source as typeof source;
-    let list: Array<{ id?: string; bangid?: string; name: string; img?: string }> = [];
+    let list: Array<{ id?: string; bangid?: string; name: string; img?: string; updateFrequency?: string }> = [];
     const errors: string[] = [];
 
     for (const candidate of fallbackSources) {
@@ -38,6 +41,24 @@ export async function GET(request: NextRequest) {
       }
     }
 
+    // 未配置 lxserver 时用网易云原生榜单兜底
+    if (list.length === 0) {
+      try {
+        const nativeBoards = await fetchNativeBoards();
+        if (nativeBoards.length > 0) {
+          actualSource = 'wy' as typeof source;
+          list = nativeBoards.map((item) => ({
+            id: item.id,
+            name: item.name,
+            img: item.cover,
+            updateFrequency: item.updateFrequency,
+          }));
+        }
+      } catch (error) {
+        errors.push(`native: ${(error as Error).message}`);
+      }
+    }
+
     return NextResponse.json({
       success: true,
       data: {
@@ -46,6 +67,7 @@ export async function GET(request: NextRequest) {
           name: item.name,
           cover: item.img,
           source: actualSource,
+          updateFrequency: item.updateFrequency || '',
         })),
         source: actualSource,
         errors,
@@ -56,3 +78,6 @@ export async function GET(request: NextRequest) {
     return internalError('获取榜单失败', (error as Error).message);
   }
 }
+
+
+export const GET = withCachedGET('music-boards', 1800, handleGET);

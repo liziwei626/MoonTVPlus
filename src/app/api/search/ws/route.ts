@@ -6,7 +6,7 @@ import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getConfig } from '@/lib/config';
 import { searchFromApi } from '@/lib/downstream';
 import { hasFeaturePermission } from '@/lib/permissions';
-import { yellowWords } from '@/lib/yellow';
+import { isAdLikeTitle, yellowWords } from '@/lib/yellow';
 import { getProxyToken } from '@/lib/emby-token';
 import {
   executeSavedSourceScript,
@@ -86,7 +86,18 @@ export async function GET(request: NextRequest) {
     config.EmbyConfig.Sources.length > 0 &&
     config.EmbyConfig.Sources.some(s => s.enabled && s.ServerURL)
   );
-  const enabledScripts = privateOnly ? [] : await listEnabledSourceScripts();
+  // 脚本源清单与 TVBox 桥接站点并行解析，减少流式搜索 start 事件前的等待
+  const [enabledScripts, bridgeSites] = await Promise.all([
+    privateOnly ? Promise.resolve([]) : listEnabledSourceScripts(),
+    privateOnly
+      ? Promise.resolve([])
+      : resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+          (error) => {
+            console.warn('[Search WS] 获取 TVBox 桥接站点失败:', error);
+            return [];
+          }
+        ),
+  ]);
 
   // 共享状态
   let streamClosed = false;
@@ -124,17 +135,6 @@ export async function GET(request: NextRequest) {
           console.error('[Search WS] 获取 Emby 源数量失败:', error);
         }
       }
-
-      // TVBox 桥接源：一个桥接 site 展开成一个本地源条目（tvbox:<siteKey>）。
-      // 桥接不可达时返回空数组，静默降级，不影响其它源。
-      const bridgeSites = privateOnly
-        ? []
-        : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
-            (error) => {
-              console.warn('[Search WS] 获取 TVBox 桥接站点失败:', error);
-              return [];
-            }
-          );
 
       const totalSourceCount =
         sortedApiSites.length +
@@ -409,6 +409,9 @@ export async function GET(request: NextRequest) {
               return !yellowWords.some((word: string) => typeName.includes(word));
             });
           }
+          filteredResults = filteredResults.filter(
+            (result) => !isAdLikeTitle(result.title)
+          );
 
           filteredResults = filteredResults.map((result) => ({
             ...result,
@@ -531,6 +534,9 @@ export async function GET(request: NextRequest) {
               return !yellowWords.some((word: string) => typeName.includes(word));
             });
           }
+          filteredResults = filteredResults.filter(
+            (result) => !isAdLikeTitle(result.title)
+          );
 
           completedSources++;
 
@@ -610,6 +616,9 @@ export async function GET(request: NextRequest) {
                       );
                     });
                   }
+                  filteredResults = filteredResults.filter(
+                    (result) => !isAdLikeTitle(result.title)
+                  );
                   filteredResults = filteredResults.map((result) => ({
                     ...result,
                     weight: result.weight ?? weightMap.get(result.source) ?? 0,

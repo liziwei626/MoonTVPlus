@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { isMusicSource, lxGetJson, unwrapLxArray } from '@/lib/music-v2';
+import { withCachedGET } from '@/lib/server/edge-cache';
+
+import { getMusicV2Config, isMusicSource, lxGetJson, unwrapLxArray } from '@/lib/music-v2';
+import { fetchNativeSonglists } from '@/lib/music/native-search';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const source = searchParams.get('source') || 'wy';
@@ -15,18 +18,52 @@ export async function GET(request: NextRequest) {
 
     if (!isMusicSource(source)) return badRequest('不支持的音源');
 
-    const payload = await lxGetJson<any>(`/api/music/songList/list?source=${source}&tagId=${encodeURIComponent(tagId)}&sortId=${encodeURIComponent(sortId)}&page=${page}`, 'none');
-    const list = unwrapLxArray<any>(payload);
+    const cfg = await getMusicV2Config();
+    let list: any[] = [];
+    let total = 0;
+    let limit = 0;
+    let actualSource: string = source;
+
+    if (cfg.enabled && cfg.baseUrl) {
+      try {
+        const payload = await lxGetJson<any>(
+          `/api/music/songList/list?source=${source}&tagId=${encodeURIComponent(tagId)}&sortId=${encodeURIComponent(sortId)}&page=${page}`,
+          'none'
+        );
+        list = unwrapLxArray<any>(payload);
+        total = payload?.total ?? payload?.data?.total ?? list.length;
+        limit = payload?.limit ?? payload?.data?.limit ?? list.length;
+      } catch (error) {
+        console.warn('[music-v2] lxserver 获取歌单失败:', (error as Error).message);
+      }
+    }
+
+    if (list.length === 0) {
+      try {
+        const native = await fetchNativeSonglists({ tagId, sortId, page, limit: 30 });
+        if (native.list.length > 0) {
+          actualSource = 'wy';
+          list = native.list.map((item) => ({
+            ...item,
+            source: 'wy',
+          }));
+          total = native.total;
+          limit = 30;
+        }
+      } catch {
+        // 保持空列表
+      }
+    }
 
     return NextResponse.json({
       success: true,
       data: {
-        source,
+        source: actualSource,
         page,
         tagId,
         sortId,
-        total: payload?.total ?? payload?.data?.total ?? list.length,
-        limit: payload?.limit ?? payload?.data?.limit ?? list.length,
+        total,
+        limit,
         list: list.map((item) => ({
           id: item.id || item.songlistId || item.listId || '',
           name: item.name || item.title || '未命名歌单',
@@ -44,3 +81,6 @@ export async function GET(request: NextRequest) {
     return internalError('获取歌单失败', (error as Error).message);
   }
 }
+
+
+export const GET = withCachedGET('music-songlists', 1800, handleGET);

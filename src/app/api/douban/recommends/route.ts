@@ -2,6 +2,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { getCacheTime } from '@/lib/config';
 import { fetchDoubanData } from '@/lib/douban';
 import { DoubanResult } from '@/lib/types';
@@ -25,7 +27,7 @@ interface DoubanRecommendApiResponse {
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
 
   // 获取参数
@@ -128,3 +130,6 @@ export async function GET(request: NextRequest) {
     );
   }
 }
+
+
+export const GET = withCachedGET('douban-recommends', 600, async (request: any) => handleGET(request));

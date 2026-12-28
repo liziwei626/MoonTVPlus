@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { suwayomiClient } from '@/lib/suwayomi.client';
 
 import { getAuthorizedUsername } from '../_utils';
@@ -16,8 +17,10 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: '缺少 mangaId' }, { status: 400 });
     }
 
-    const chapters = await suwayomiClient.getChapters(mangaId);
-    return NextResponse.json({ chapters });
+    return withEdgeCache('manga-chapters', mangaId, 600, async () => {
+      const chapters = await suwayomiClient.getChapters(mangaId);
+      return NextResponse.json({ chapters });
+    });
   } catch (error) {
     return NextResponse.json(
       { error: (error as Error).message },

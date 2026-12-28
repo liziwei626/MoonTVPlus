@@ -2,6 +2,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireFeaturePermission } from '@/lib/permissions';
+import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 
 export const runtime = 'nodejs';
 
@@ -20,21 +21,8 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 安全检查：只允许代理音乐平台的音频和图片 CDN
-    const allowedDomains = [
-      'sycdn.kuwo.cn',
-      'kwcdn.kuwo.cn',
-      'img1.kwcdn.kuwo.cn',
-      'img2.kwcdn.kuwo.cn',
-      'img3.kwcdn.kuwo.cn',
-      'img4.kwcdn.kuwo.cn',
-      'music.163.com',
-      'y.qq.com',
-      'ws.stream.qqmusic.qq.com',
-      'isure.stream.qqmusic.qq.com',
-      'dl.stream.qqmusic.qq.com',
-    ];
-
+    // 落雪音源解析出的播放地址可能来自任意公开 CDN，
+    // 因此改为 SSRF 校验（禁止内网/非法地址），并保留登录与音乐权限校验。
     let urlObj: URL;
     try {
       urlObj = new URL(url);
@@ -44,15 +32,14 @@ export async function GET(request: NextRequest) {
         { status: 400 }
       );
     }
-
-    const isAllowed = allowedDomains.some(domain =>
-      urlObj.hostname === domain || urlObj.hostname.endsWith(`.${domain}`)
-    );
-
-    if (!isAllowed) {
-      console.warn(`拒绝代理音频请求: ${urlObj.hostname}`);
+    if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+      return NextResponse.json({ error: '不支持的协议' }, { status: 400 });
+    }
+    const isSafe = await validateProxyUrlServerSide(url);
+    if (!isSafe) {
+      console.warn(`拒绝代理音频请求（内网/非法地址）: ${urlObj.hostname}`);
       return NextResponse.json(
-        { error: '不允许的目标域名' },
+        { error: '不允许的目标地址' },
         { status: 403 }
       );
     }
@@ -63,8 +50,17 @@ export async function GET(request: NextRequest) {
     // 构建上游请求头
     const upstreamHeaders: Record<string, string> = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      'Referer': 'http://www.kuwo.cn/',
     };
+    const hostname = urlObj.hostname.toLowerCase();
+    if (hostname.includes('kuwo.cn')) {
+      upstreamHeaders['Referer'] = 'http://www.kuwo.cn/';
+    } else if (hostname.includes('qq.com')) {
+      upstreamHeaders['Referer'] = 'https://y.qq.com/';
+    } else if (hostname.includes('163.com') || hostname.includes('126.net')) {
+      upstreamHeaders['Referer'] = 'https://music.163.com/';
+    } else if (hostname.includes('migu.cn')) {
+      upstreamHeaders['Referer'] = 'https://music.migu.cn/';
+    }
 
     // 如果有 Range 请求，转发给上游
     if (range) {

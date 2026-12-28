@@ -87,6 +87,7 @@ import {
   FEATURE_PERMISSION_OPTIONS,
 } from '@/lib/feature-permissions';
 import { MAIN_SOURCE_NAME } from '@/lib/openlist-sources';
+import { lxSourceRuntime } from '@/lib/music/lx-source-runtime';
 import { isTVBoxBridgeSource } from '@/lib/tvbox-bridge.shared';
 import { getWebSearchProvider } from '@/lib/web-search-config';
 import { useBangumiProxyScript } from '@/hooks/useBangumiProxyScript';
@@ -17682,6 +17683,35 @@ const MusicConfigComponent = ({
   const [proxyEnabled, setProxyEnabled] = useState(true);
   const [showMusicDisclaimer, setShowMusicDisclaimer] = useState(false);
   const [musicCountdown, setMusicCountdown] = useState(10);
+  const [lxSources, setLxSources] = useState<
+    Array<{
+      id: string;
+      name: string;
+      version?: string;
+      enabled: boolean;
+      sources?: Record<
+        string,
+        { type: string; actions: string[]; qualitys: string[] }
+      >;
+    }>
+  >([]);
+  const [lxScript, setLxScript] = useState('');
+  const [lxBusy, setLxBusy] = useState(false);
+  const lxFileRef = useRef<HTMLInputElement | null>(null);
+
+  const loadLxSources = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/music/lx-sources');
+      const data = await res.json();
+      if (res.ok) setLxSources(data.sources || []);
+    } catch {
+      // 忽略读取失败
+    }
+  }, []);
+
+  useEffect(() => {
+    loadLxSources();
+  }, [loadLxSources]);
 
   useEffect(() => {
     if (config?.MusicConfig) {
@@ -17704,10 +17734,6 @@ const MusicConfigComponent = ({
     await withLoading('saveMusicConfig', async () => {
       try {
         const normalizedBaseUrl = baseUrl.trim().replace(/\/$/, '');
-
-        if (enabled && !normalizedBaseUrl) {
-          throw new Error('启用音乐功能时必须填写 lxserver 地址');
-        }
 
         const response = await fetch('/api/admin/music', {
           method: 'POST',
@@ -17735,6 +17761,71 @@ const MusicConfigComponent = ({
         throw error;
       }
     });
+  };
+
+  const handleImportLxSource = async () => {
+    const script = lxScript.trim();
+    if (!script) {
+      showError('请先粘贴落雪音源脚本或选择 .js 文件', showAlert);
+      return;
+    }
+    setLxBusy(true);
+    try {
+      // 在浏览器沙箱里试运行一遍，拿到支持的平台/音质，并提前发现坏脚本
+      const validation = await lxSourceRuntime.validateScript(script);
+      if (!validation.ok) {
+        throw new Error(validation.error || '脚本校验失败');
+      }
+      const response = await fetch('/api/admin/music/lx-sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'import',
+          script,
+          sources: validation.sources,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '导入失败');
+      setLxScript('');
+      await loadLxSources();
+      showSuccess('落雪音源导入成功', showAlert);
+    } catch (error) {
+      showError(
+        error instanceof Error ? error.message : '导入落雪音源失败',
+        showAlert
+      );
+    } finally {
+      setLxBusy(false);
+    }
+  };
+
+  const handleToggleLxSource = async (id: string, enabledNow: boolean) => {
+    try {
+      const response = await fetch('/api/admin/music/lx-sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'toggle', id, enabled: !enabledNow }),
+      });
+      if (!response.ok) throw new Error('操作失败');
+      await loadLxSources();
+    } catch (error) {
+      showError(error instanceof Error ? error.message : '操作失败', showAlert);
+    }
+  };
+
+  const handleDeleteLxSource = async (id: string) => {
+    try {
+      const response = await fetch('/api/admin/music/lx-sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id }),
+      });
+      if (!response.ok) throw new Error('删除失败');
+      await loadLxSources();
+    } catch (error) {
+      showError(error instanceof Error ? error.message : '删除失败', showAlert);
+    }
   };
 
   return (
@@ -17929,6 +18020,109 @@ const MusicConfigComponent = ({
         >
           {isLoading('saveMusicConfig') ? '保存中...' : '保存音乐配置'}
         </button>
+      </div>
+
+      <div className='border-t border-gray-200 dark:border-gray-700 pt-6 space-y-4'>
+        <div>
+          <h3 className='text-sm font-medium text-gray-900 dark:text-gray-100'>
+            落雪音源（LX Music 自定义源）
+          </h3>
+          <p className='text-xs text-gray-500 dark:text-gray-400 mt-1'>
+            直接导入落雪音乐 .js 音源脚本，可一次支持网易云/QQ 音乐/酷我/酷狗/咪咕，
+            并解析更高音质与 VIP 曲目。脚本会在浏览器端沙箱中运行，不会暴露登录信息。
+            未导入时音乐页会用网易云/酷我原生接口兜底。
+          </p>
+        </div>
+
+        <div className='space-y-2'>
+          <textarea
+            value={lxScript}
+            onChange={(e) => setLxScript(e.target.value)}
+            rows={4}
+            placeholder='粘贴落雪音源脚本内容（通常以 /*! @name ... */ 开头），或点击下方选择 .js 文件'
+            className='w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 font-mono text-xs'
+          />
+          <div className='flex flex-wrap items-center gap-2'>
+            <input
+              ref={lxFileRef}
+              type='file'
+              accept='.js,text/javascript,application/javascript'
+              className='hidden'
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const text = await file.text();
+                setLxScript(text);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type='button'
+              onClick={() => lxFileRef.current?.click()}
+              className={buttonStyles.secondary}
+            >
+              选择 .js 文件
+            </button>
+            <button
+              type='button'
+              onClick={handleImportLxSource}
+              disabled={lxBusy}
+              className={lxBusy ? buttonStyles.disabled : buttonStyles.primary}
+            >
+              {lxBusy ? '校验并导入中...' : '导入落雪音源'}
+            </button>
+          </div>
+        </div>
+
+        {lxSources.length === 0 ? (
+          <p className='text-xs text-gray-500 dark:text-gray-400'>
+            暂未导入落雪音源
+          </p>
+        ) : (
+          <div className='space-y-2'>
+            {lxSources.map((item) => (
+              <div
+                key={item.id}
+                className='flex flex-wrap items-center justify-between gap-2 p-3 bg-gray-50 dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700'
+              >
+                <div className='min-w-0'>
+                  <div className='text-sm font-medium text-gray-900 dark:text-gray-100 truncate'>
+                    {item.name}
+                    {item.version ? ` v${item.version}` : ''}
+                  </div>
+                  <div className='text-xs text-gray-500 dark:text-gray-400'>
+                    {item.sources
+                      ? `支持：${Object.entries(item.sources)
+                          .map(
+                            ([key, info]) =>
+                              `${key}(${(info.qualitys || []).join('/')})`
+                          )
+                          .join('、')}`
+                      : '平台信息待首次播放时识别'}
+                    {' · '}
+                    {item.enabled ? '已启用' : '已停用'}
+                  </div>
+                </div>
+                <div className='flex items-center gap-2'>
+                  <button
+                    type='button'
+                    onClick={() => handleToggleLxSource(item.id, item.enabled)}
+                    className={buttonStyles.secondary}
+                  >
+                    {item.enabled ? '停用' : '启用'}
+                  </button>
+                  <button
+                    type='button'
+                    onClick={() => handleDeleteLxSource(item.id)}
+                    className={buttonStyles.danger}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <AlertModal

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { getAuthorizedUsername } from '../_utils';
 import { getSuwayomiConfig, loginWithSimpleAuth } from '@/lib/suwayomi.client';
 
@@ -32,6 +33,11 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: '缺少 path 参数' }, { status: 400 });
     }
 
+    return withEdgeCache(
+      'manga-image',
+      pathOrUrl,
+      86400,
+      async () => {
     const config = await getSuwayomiConfig();
     const upstreamUrl = resolveUpstreamUrl(config.serverBaseUrl, pathOrUrl);
     const buildHeaders = async (
@@ -85,6 +91,9 @@ export async function GET(request: NextRequest) {
       status: 200,
       headers,
     });
+      },
+      { maxBodyBytes: 8 * 1024 * 1024 }
+    );
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : '图片代理失败' },

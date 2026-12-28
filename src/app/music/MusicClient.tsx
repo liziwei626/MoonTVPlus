@@ -54,6 +54,7 @@ import {
 import { useWatchRoomContextSafe } from '@/components/WatchRoomProvider';
 import { cn } from '@/lib/cn';
 import { getSourceDisplayLabel, normalizeSource, SourcePill } from '@/lib/music/shared';
+import { lxSourceRuntime } from '@/lib/music/lx-source-runtime';
 import type { MusicQuality, MusicSource, Song } from '@/lib/music/types';
 import type { MusicQueueItem, MusicSyncState } from '@/types/watch-room';
 
@@ -650,6 +651,37 @@ export default function MusicClient({ children: _children }: { children?: React.
     return `/api/music/v2/stream?${params.toString()}`;
   };
 
+  // 播放地址：优先用管理员导入的落雪音源脚本（浏览器端沙箱解析），
+  // 解析失败/未导入时回退到服务端链路（lxserver → 原生接口 → 代理流）。
+  const resolvePlaybackUrl = async (
+    song: Song,
+    source: MusicSource,
+    songQuality: MusicQuality
+  ) => {
+    try {
+      const resolved = await lxSourceRuntime.resolveMusicUrl(
+        {
+          id: song.id,
+          name: song.name,
+          artist: song.artist,
+          album: song.album,
+          pic: song.pic,
+          source,
+          songmid: song.songmid,
+          durationText: song.durationText,
+          duration: song.duration,
+        },
+        songQuality
+      );
+      if (resolved?.url) {
+        return `/api/music/proxy?url=${encodeURIComponent(resolved.url)}`;
+      }
+    } catch (error) {
+      console.warn('落雪音源解析失败，回退默认播放链路:', error);
+    }
+    return buildStreamUrl(song, source, songQuality);
+  };
+
   const getMusicProxyEnabled = () => {
     if (typeof window === 'undefined') return true;
     return (window as any).RUNTIME_CONFIG?.MUSIC_PROXY_ENABLED !== false;
@@ -796,6 +828,14 @@ export default function MusicClient({ children: _children }: { children?: React.
     setMusicProxyEnabled(getMusicProxyEnabled());
   }, []);
 
+  // 空闲时预热落雪音源脚本 Worker，减少首次点击播放等待
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      lxSourceRuntime.warmup().catch(() => undefined);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, []);
+
   // 页面加载时恢复播放状态和数据库记录
   useEffect(() => {
     const initializePlayState = async () => {
@@ -873,7 +913,7 @@ export default function MusicClient({ children: _children }: { children?: React.
           };
 
           if (proxyEnabled) {
-            const streamUrl = buildStreamUrl(latestDbSong, platform, selectedQuality);
+            const streamUrl = await resolvePlaybackUrl(latestDbSong, platform, selectedQuality);
             setCurrentSongUrl(streamUrl);
 
             if (audioRef.current) {
@@ -1133,7 +1173,7 @@ export default function MusicClient({ children: _children }: { children?: React.
       }));
 
       if (proxyEnabled) {
-        const streamUrl = buildStreamUrl(song, platform, quality);
+        const streamUrl = await resolvePlaybackUrl(song, platform, quality);
         setCurrentSongUrl(streamUrl);
 
         if (audioRef.current) {
@@ -1362,7 +1402,7 @@ export default function MusicClient({ children: _children }: { children?: React.
       let nextSongUrl = '';
 
       if (proxyEnabled) {
-        nextSongUrl = buildStreamUrl(targetSong, targetPlatform, nextQuality);
+        nextSongUrl = await resolvePlaybackUrl(targetSong, targetPlatform, nextQuality);
       } else {
         const data = await fetchPlayData(targetSong, targetPlatform, nextQuality, true);
         if (!isStillTargetSong()) return;

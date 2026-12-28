@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getCachedLiveChannels } from '@/lib/live';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { requireFeaturePermission } from '@/lib/permissions';
 
 export const runtime = 'nodejs';
@@ -21,6 +22,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: '缺少频道tvg-id参数' }, { status: 400 });
     }
 
+    return withEdgeCache('live-epg', `${sourceKey}|${tvgId}`, 600, async () => {
     const channelData = await getCachedLiveChannels(sourceKey);
 
     if (!channelData) {
@@ -47,6 +49,7 @@ export async function GET(request: NextRequest) {
         epgUrl: channelData.epgUrl,
         programs: epgData
       }
+    });
     });
   } catch (error) {
     return NextResponse.json(

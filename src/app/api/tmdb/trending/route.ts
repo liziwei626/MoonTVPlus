@@ -2,6 +2,8 @@
 
 import { NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { getConfig } from '@/lib/config';
 import { fetchDoubanData } from '@/lib/douban';
 import { getTMDBTrendingContent, getTMDBVideos } from '@/lib/tmdb.client';
@@ -16,7 +18,7 @@ let doubanCache: { data: any; timestamp: number } | null = null;
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+async function handleGET() {
   try {
     // 获取配置
     const config = await getConfig();
@@ -389,3 +391,6 @@ async function getDoubanBannerContent(): Promise<{ code: number; list: any[] }> 
     return { code: 500, list: [] };
   }
 }
+
+
+export const GET = withCachedGET('tmdb-trending', 3600, async (request: any) => handleGET());

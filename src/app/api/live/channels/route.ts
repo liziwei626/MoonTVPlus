@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getCachedLiveChannels } from '@/lib/live';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { requireFeaturePermission } from '@/lib/permissions';
 
 export const runtime = 'nodejs';
@@ -17,15 +18,17 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: '缺少直播源参数' }, { status: 400 });
     }
 
-    const channelData = await getCachedLiveChannels(sourceKey);
+    return withEdgeCache('live-channels', sourceKey, 300, async () => {
+      const channelData = await getCachedLiveChannels(sourceKey);
 
-    if (!channelData) {
-      return NextResponse.json({ error: '频道信息未找到' }, { status: 404 });
-    }
+      if (!channelData) {
+        return NextResponse.json({ error: '频道信息未找到' }, { status: 404 });
+      }
 
-    return NextResponse.json({
-      success: true,
-      data: channelData.channels
+      return NextResponse.json({
+        success: true,
+        data: channelData.channels
+      });
     });
   } catch (error) {
     console.error('[live/channels] error:', error);

@@ -26,6 +26,7 @@ import { createPortal } from 'react-dom';
 
 import { isAnimeCategoryText } from '@/lib/anime-keyword-expr';
 import { getAuthInfoFromBrowserCookie } from '@/lib/auth';
+import { canonicalTitle } from '@/lib/title-normalize';
 import {
   addSearchHistory,
   clearSearchHistory,
@@ -379,13 +380,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     return order === 'asc' ? aNum - bNum : bNum - aNum;
   };
 
-  // 规范化标题用于聚合（去除特殊符号、括号、空格和全角空格）
-  const normalizeTitle = (title: string) => {
-    return title
-      .replace(/[\s\u3000]/g, '') // 去除空格和全角空格
-      .replace(/[()（）[\]【】{}「」『』<>《》]/g, '') // 去除各种括号
-      .replace(/[^\w\u4e00-\u9fa5]/g, ''); // 去除特殊符号，保留字母、数字、下划线和中文
-  };
+  // 规范化标题用于聚合（繁简、季号、年份、画质等命名差异折叠为同一 key）
+  const normalizeTitle = (title: string) => canonicalTitle(title);
 
   // 辅助函数：获取视频类型
   const getType = (item: SearchResult): 'movie' | 'tv' => {
@@ -495,16 +491,46 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         }
       });
 
-      // 如果有有效年份组
+      // 有有效年份时：年份相差 <=1 的视为同一部（不同源年份标注略有出入），
+      // 相差 >=2 的保留为不同作品（同名翻拍等）。
+      // 无年份的结果只并入最大的一组，不再复制到每个年份组（避免同一条目重复出现）。
       if (withYear.size > 0) {
-        // 将无年份的结果复制到每个有年份的组中
-        withYear.forEach((yearGroup, year) => {
-          const finalKey = `${preliminaryKey}-${year}`;
-          // 合并：有年份的 + 无年份的（复制）
-          const mergedGroup = [...yearGroup, ...withoutYear];
-          finalMap.set(finalKey, mergedGroup);
-          keyOrder.push(finalKey);
+        const yearNums = Array.from(withYear.keys())
+          .map((y) => parseInt(y, 10))
+          .filter((n) => Number.isFinite(n))
+          .sort((a, b) => a - b);
+
+        const clusters: { years: number[]; items: SearchResult[] }[] = [];
+        yearNums.forEach((y) => {
+          const last = clusters[clusters.length - 1];
+          const items = withYear.get(String(y)) || [];
+          if (last && y - last.years[last.years.length - 1] <= 1) {
+            last.years.push(y);
+            last.items.push(...items);
+          } else {
+            clusters.push({ years: [y], items: [...items] });
+          }
         });
+
+        if (clusters.length === 1) {
+          const finalKey = `${preliminaryKey}-${clusters[0].years[0]}`;
+          finalMap.set(finalKey, [...clusters[0].items, ...withoutYear]);
+          keyOrder.push(finalKey);
+        } else {
+          const largest = clusters.reduce((a, b) =>
+            b.items.length > a.items.length ? b : a
+          );
+          clusters.forEach((cluster) => {
+            const finalKey = `${preliminaryKey}-${cluster.years[0]}`;
+            finalMap.set(
+              finalKey,
+              cluster === largest
+                ? [...cluster.items, ...withoutYear]
+                : cluster.items
+            );
+            keyOrder.push(finalKey);
+          });
+        }
       } else if (withoutYear.length > 0) {
         // 如果完全没有年份信息，单独成组
         const finalKey = `${preliminaryKey}-unknown`;

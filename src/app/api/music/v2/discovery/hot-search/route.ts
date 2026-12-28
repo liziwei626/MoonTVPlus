@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { isMusicSource, lxGetJson } from '@/lib/music-v2';
+import { fetchNativeHotSearch } from '@/lib/music/native-search';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
@@ -32,7 +35,7 @@ function normalizeHotSearchPayload(payload: LxHotSearchPayload, fallbackSource: 
     .filter((item) => item.keyword);
 }
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const source = searchParams.get('source') || 'mg';
@@ -48,6 +51,15 @@ export async function GET(request: NextRequest) {
         if (list.length > 0) break;
       } catch {
         continue;
+      }
+    }
+
+    if (list.length === 0) {
+      try {
+        const native = await fetchNativeHotSearch();
+        if (native.length > 0) list = native;
+      } catch {
+        // 保持空列表
       }
     }
 
@@ -68,3 +80,6 @@ export async function GET(request: NextRequest) {
     return internalError('获取热搜失败', (error as Error).message);
   }
 }
+
+
+export const GET = withCachedGET('music-hot-search', 600, handleGET);

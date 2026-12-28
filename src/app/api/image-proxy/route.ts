@@ -5,6 +5,7 @@ import nodeFetch from 'node-fetch';
 import { NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 
 export const runtime = 'nodejs';
 
@@ -98,6 +99,11 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Missing image URL' }, { status: 400 });
   }
 
+  return withEdgeCache(
+    'image-proxy',
+    `${source || ''}|${imageUrl}`,
+    15720000,
+    async () => {
   try {
     const imageResponse = await fetchImage(imageUrl, { source });
 
@@ -141,4 +147,7 @@ export async function GET(request: Request) {
       { status: 500 }
     );
   }
+    },
+    { maxBodyBytes: 8 * 1024 * 1024 }
+  );
 }

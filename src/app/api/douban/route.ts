@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { getCacheTime } from '@/lib/config';
 import { fetchDoubanData } from '@/lib/douban';
 import { DoubanItem, DoubanResult } from '@/lib/types';
@@ -15,7 +17,7 @@ interface DoubanApiResponse {
 
 export const runtime = 'nodejs';
 
-export async function GET(request: Request) {
+async function handleGET(request: Request) {
   const { searchParams } = new URL(request.url);
 
   // 获取参数
@@ -175,3 +177,6 @@ function handleTop250(pageStart: number) {
       );
     });
 }
+
+
+export const GET = withCachedGET('douban-list', 600, async (request: any) => handleGET(request));

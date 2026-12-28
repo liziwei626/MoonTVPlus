@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { filterAdsFromM3U8Smart } from '@/lib/m3u8-ad-filter';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { validateProxyUrlServerSide } from '@/lib/server/ssrf';
 
 export const runtime = 'nodejs';
@@ -79,40 +80,67 @@ export async function GET(request: NextRequest) {
     const m3u8UrlObj = new URL(m3u8Url);
     // 上游 CDN 边缘节点抖动明显（同一 URL 直连 200、经 Cloudflare 出网偶发 404/502，
     // 且两个解析 IP 里有一个会短暂返回 404），重试 8 次、延迟递增把抖动吃掉。
-    let response: Response | null = null;
-    let lastStatus = 0;
-    const retryDelays = [0, 200, 400, 600, 800, 1000, 1200, 1500];
-    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
-      if (retryDelays[attempt] > 0) {
-        await new Promise((res) => setTimeout(res, retryDelays[attempt]));
-      }
-      try {
-        const r = await fetch(m3u8Url, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': '*/*',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Referer': `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
-            'Cache-Control': 'no-cache',
-          },
-          cache: 'no-store',
-        });
-        if (r.ok) {
-          response = r;
-          break;
+    // 原始播放列表缓存 60 秒：拖动进度、重进播放页、多端同时看都直接命中边缘缓存，
+    // 不再重复等待上游 CDN 的抖动重试。
+    const response = await withEdgeCache(
+      'm3u8-raw',
+      m3u8Url,
+      60,
+      async () => {
+        let upstream: Response | null = null;
+        let lastStatus = 0;
+        const retryDelays = [0, 200, 400, 600, 800, 1000, 1200, 1500];
+        for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+          if (retryDelays[attempt] > 0) {
+            await new Promise((res) => setTimeout(res, retryDelays[attempt]));
+          }
+          try {
+            const r = await fetch(m3u8Url, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': '*/*',
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                'Referer': `${m3u8UrlObj.protocol}//${m3u8UrlObj.host}/`,
+                'Cache-Control': 'no-cache',
+              },
+              cache: 'no-store',
+            });
+            if (r.ok) {
+              upstream = r;
+              break;
+            }
+            lastStatus = r.status;
+            try { await r.body?.cancel(); } catch {}
+          } catch {
+            lastStatus = lastStatus || 502;
+          }
         }
-        lastStatus = r.status;
-        try { await r.body?.cancel(); } catch {}
-      } catch {
-        lastStatus = lastStatus || 502;
-      }
-    }
 
-    if (!response) {
-      return NextResponse.json(
-        { error: '获取 m3u8 文件失败' },
-        { status: lastStatus || 502 }
-      );
+        if (!upstream) {
+          return NextResponse.json(
+            { error: '获取 m3u8 文件失败' },
+            { status: lastStatus || 502 }
+          );
+        }
+        return upstream;
+      },
+      {
+        // 只缓存文本型播放列表；直链媒体流走透传不缓存
+        shouldCache: (res) => {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          return (
+            res.ok &&
+            (ct === '' ||
+              ct.includes('mpegurl') ||
+              ct.includes('text/') ||
+              ct.includes('application/json'))
+          );
+        },
+      }
+    );
+
+    if (!response.ok) {
+      return response;
     }
 
     // 后端 MIME Sniffing: 防御伪装成 m3u8 的大文件二进制流

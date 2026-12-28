@@ -1,11 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { isMusicSource, lxGetJson, LxServerSong, normalizeLxSong } from '@/lib/music-v2';
+import { withCachedGET } from '@/lib/server/edge-cache';
+
+import {
+  getMusicV2Config,
+  isMusicSource,
+  lxGetJson,
+  LxServerSong,
+  MusicSource,
+  normalizeLxSong,
+} from '@/lib/music-v2';
 import { badRequest, internalError } from '@/lib/music-v2-api';
+import {
+  isNativeMusicSource,
+  searchNativeMusic,
+} from '@/lib/music/native-search';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const q = searchParams.get('q')?.trim() || '';
@@ -21,7 +34,62 @@ export async function GET(request: NextRequest) {
       return badRequest('当前音源不支持歌手/专辑搜索');
     }
 
-    const list = await lxGetJson<any[]>(`/api/music/search?name=${encodeURIComponent(q)}&source=${source}&type=${type}&page=${page}&limit=${limit}`, 'none');
+    const cfg = await getMusicV2Config();
+    let list: any[] | null = null;
+    let lxServerError = '';
+
+    if (cfg.enabled && cfg.baseUrl) {
+      try {
+        list = await lxGetJson<any[]>(
+          `/api/music/search?name=${encodeURIComponent(q)}&source=${source}&type=${type}&page=${page}&limit=${limit}`,
+          'none'
+        );
+      } catch (error) {
+        lxServerError = (error as Error).message;
+        console.warn('[music-v2] lxserver 搜索失败，尝试原生搜索:', lxServerError);
+      }
+    }
+
+    if ((!Array.isArray(list) || list.length === 0) && type === 'song') {
+      if (isNativeMusicSource(source)) {
+        const nativeSongs = await searchNativeMusic(
+          source as MusicSource,
+          q,
+          page,
+          limit
+        );
+        return NextResponse.json(
+          {
+            success: true,
+            data: {
+              list: nativeSongs,
+              type,
+              page,
+              limit,
+              hasMore: nativeSongs.length >= limit,
+            },
+          },
+          {
+            headers: {
+              'Cache-Control':
+                'public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600',
+            },
+          }
+        );
+      }
+    }
+
+    if (!Array.isArray(list)) {
+      // 既没有 lxserver 又没有原生兜底（如 tx/kg/mg 且未配置 lxserver）
+      return NextResponse.json(
+        {
+          success: true,
+          data: { list: [], type, page, limit, hasMore: false },
+          message: lxServerError || '未配置音乐服务，且当前音源没有原生搜索兜底',
+        },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
 
     return NextResponse.json(
       {
@@ -44,3 +112,6 @@ export async function GET(request: NextRequest) {
     return internalError('搜索歌曲失败', (error as Error).message);
   }
 }
+
+
+export const GET = withCachedGET('music-search', 1800, handleGET);

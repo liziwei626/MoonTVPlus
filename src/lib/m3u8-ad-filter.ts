@@ -23,6 +23,12 @@ const HEAD_AD_SECONDS: Record<string, number> = {
   baidu: 16,
   dzzy: 15,
   wujin: 19,
+  // 红牛族（红牛/金鹰/光速/红牛2 共用同一上游）：片头 0~20s 为
+  // 「本片由 69850.com 赞助播出 主营：棋牌 体育 真人娱乐 电子 捕鱼」赌博贴片。
+  hongniu: 20,
+  hongniu2: 20,
+  jinying: 20,
+  guangsu: 20,
 };
 
 function isAdUrl(u: string): boolean {
@@ -205,18 +211,20 @@ export function filterAdsFromM3U8Smart(type: string, m3u8Content: string): strin
   for (let bi = 0; bi < blocks.length; bi++) {
     const blk = blocks[bi];
     if (bi === dominantIdx || blk.segs.length === 0 || blk.marker) continue;
-    if (blk.segs.length > 6) continue;
+    if (blk.segs.length > 10) continue;
     let sum = 0;
     for (const s of blk.segs) sum += s.dur;
-    if (sum <= 30) smallBlocks.push(blk);
+    if (sum <= 45) smallBlocks.push(blk);
   }
   let smallSegN = 0;
   for (const b of smallBlocks) smallSegN += b.segs.length;
+  let bigSegN = 0;
+  for (const b of blocks) if (b.segs.length >= 20) bigSegN += b.segs.length;
   if (
     smallBlocks.length > 0 &&
-    smallBlocks.length <= 3 &&
+    smallBlocks.length <= 4 &&
     smallSegN <= segmentsTotal * 0.1 &&
-    blocks[dominantIdx].segs.length >= segmentsTotal * 0.5
+    bigSegN >= segmentsTotal * 0.8
   ) {
     for (const blk of smallBlocks) {
       for (const s of blk.segs) {
@@ -227,6 +235,40 @@ export function filterAdsFromM3U8Smart(type: string, m3u8Content: string): strin
       }
     }
   }
+
+  // 0b2) 重复广告块：同一时长序列（四舍五入到 0.5s）的小块出现 >=2 次，
+  //      且这些块合计 <=10% 分段、正片大块仍占 >=70%，判定为反复插播的广告。
+  //      典型：量子资源 7 段 25.8s、森林资源 9 段 25.8s、优质/360 的 4 段 16s 广告。
+  //      森林/量子这类源正片常被切成多段大块，旧规则「最大块 >=50%」会失效。
+  const repeatGroups = new Map<string, Block[]>();
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const blk = blocks[bi];
+    if (blk.segs.length === 0 || blk.segs.length > 12 || blk.marker) continue;
+    let sum = 0;
+    for (const s of blk.segs) sum += s.dur;
+    if (sum > 60) continue;
+    const sig = blk.segs
+      .map((s) => Math.round(s.dur * 2))
+      .join(',');
+    const arr = repeatGroups.get(sig) || [];
+    arr.push(blk);
+    repeatGroups.set(sig, arr);
+  }
+  repeatGroups.forEach((sameBlocks) => {
+    if (sameBlocks.length < 2) return;
+    let n = 0;
+    for (const b of sameBlocks) n += b.segs.length;
+    if (n > segmentsTotal * 0.1) return;
+    if (bigSegN < segmentsTotal * 0.7) return;
+    for (const b of sameBlocks) {
+      for (const s of b.segs) {
+        if (!s.drop) {
+          s.drop = true;
+          softDrops.push(s);
+        }
+      }
+    }
+  });
 
   // 0c) 片头硬贴片（按源配置，按秒累计）：广告烧在开头几秒画面里、段时长与正片一致，
   //     统计上分不出来，只能按实测秒数吃掉开头累计时长（跨集段长略变也能对得上）。

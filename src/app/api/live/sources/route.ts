@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
 import { requireFeaturePermission } from '@/lib/permissions';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { syncTVBoxLiveSources } from '@/lib/tvbox-live.server';
 import {
   buildLocalTVBoxLiveUrl,
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
     } catch (error) {
       console.warn('[live/sources] 同步 TVBox 直播源失败:', error);
     }
+    return withEdgeCache('live-sources', 'all', 300, async () => {
     const config = await getConfig();
 
     if (!config) {
@@ -54,6 +56,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data: liveSources,
+    });
     });
   } catch (error) {
     console.error('获取直播源失败:', error);

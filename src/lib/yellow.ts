@@ -27,3 +27,18 @@ export const yellowWords = [
   '伦理',
   '日本伦理',
 ];
+
+// 采集源里混入的赌博/引流广告条目（标题层过滤）。
+// 只匹配强广告特征，避免误伤正常影视名（如「赌场风云」）。
+const AD_TITLE_PATTERNS: RegExp[] = [
+  /最新地址|发布页|永久域名|备用域名|防走失|回家地址|地址发布/i,
+  /注册送|首存|充值送|彩金|返水|提款|投注|下注|盘口|赔率/i,
+  /现金网|娱乐城|棋牌|百家乐|电子游艺|真人娱乐|捕鱼|体育投注/i,
+  /威尼斯人|新葡京|太阳城|银河娱乐/i,
+  /(澳门|皇冠|葡京).{0,8}(赌场|娱乐|现金|注册|官网|投注)/i,
+];
+
+export function isAdLikeTitle(title: string | undefined | null): boolean {
+  if (!title) return false;
+  return AD_TITLE_PATTERNS.some((re) => re.test(title));
+}

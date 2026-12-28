@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
 import { getDetailFromApi } from '@/lib/downstream';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import {
   executeSavedSourceScript,
   normalizeScriptDetailResult,
@@ -12,7 +13,7 @@ import {
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleDetail(request: NextRequest) {
   const authInfo = getAuthInfoFromCookie(request);
   if (!authInfo || !authInfo.username) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -285,4 +286,24 @@ export async function GET(request: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+
+// 边缘缓存：同一用户查看同一部影片的详情 10 分钟内直接命中缓存
+export async function GET(request: NextRequest) {
+  const authInfo = getAuthInfoFromCookie(request);
+  if (!authInfo || !authInfo.username) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  const { searchParams } = new URL(request.url);
+  const id = searchParams.get('id') || '';
+  const sourceCode = searchParams.get('source') || '';
+  if (!id || !sourceCode) return handleDetail(request);
+  const key = [
+    authInfo.username,
+    sourceCode,
+    id,
+    searchParams.get('special') || '',
+  ].join('|');
+  return withEdgeCache('detail', key, 600, () => handleDetail(request));
 }

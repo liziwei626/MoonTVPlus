@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { isMusicSource, lxGetJson, LxServerSong, normalizeLxSong, unwrapLxArray } from '@/lib/music-v2';
 import { badRequest, internalError } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id')?.trim() || '';
@@ -27,3 +29,6 @@ export async function GET(request: NextRequest) {
     return internalError('获取专辑歌曲失败', (error as Error).message);
   }
 }
+
+
+export const GET = withCachedGET('music-album-songs', 3600, handleGET);

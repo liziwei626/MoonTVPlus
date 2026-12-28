@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { fetchDoubanData } from '@/lib/douban';
 
 export const runtime = 'nodejs';
@@ -23,7 +25,7 @@ interface DoubanSearchResponse {
  * GET /api/douban/search?q=<query>
  * 搜索豆瓣影视作品
  */
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const query = searchParams.get('q');
 
@@ -48,3 +50,6 @@ export async function GET(request: NextRequest) {
     );
   }
 }
+
+
+export const GET = withCachedGET('douban-search', 600, async (request: any) => handleGET(request));

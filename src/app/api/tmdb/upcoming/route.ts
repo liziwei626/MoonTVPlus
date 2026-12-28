@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withCachedGET } from '@/lib/server/edge-cache';
+
 import { getConfig } from '@/lib/config';
 import { getTMDBUpcomingContent } from '@/lib/tmdb.client';
 
@@ -12,7 +14,7 @@ interface CacheItem {
 let cache: CacheItem | null = null;
 const CACHE_DURATION = 60 * 60 * 1000; // 1小时（毫秒）
 
-export async function GET(request: NextRequest) {
+async function handleGET(request: NextRequest) {
   try {
     // 检查缓存是否存在且未过期
     const now = Date.now();
@@ -67,3 +69,6 @@ export async function GET(request: NextRequest) {
     );
   }
 }
+
+
+export const GET = withCachedGET('tmdb-upcoming', 3600, async (request: any) => handleGET(request));

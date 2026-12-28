@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { MangaRecommendType } from '@/lib/manga.types';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { suwayomiClient } from '@/lib/suwayomi.client';
 
 import { getAuthorizedUsername } from '../_utils';
@@ -22,8 +23,9 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ mangas: [], hasNextPage: false });
     }
 
-    const result = await suwayomiClient.getRecommendedManga(sourceId, type, page);
-    return NextResponse.json(result);
+    return withEdgeCache('manga-recommend', `${sourceId}|${type}|${page}`, 600, async () =>
+      NextResponse.json(await suwayomiClient.getRecommendedManga(sourceId, type, page))
+    );
   } catch (error) {
     return NextResponse.json({ error: (error as Error).message }, { status: 500 });
   }

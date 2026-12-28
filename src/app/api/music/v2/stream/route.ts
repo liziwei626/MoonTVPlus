@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { extractSongmid, isMusicSource, lxPostJson, normalizeMusicQuality, normalizeSong } from '@/lib/music-v2';
+import { isMusicSource, normalizeMusicQuality, normalizeSong } from '@/lib/music-v2';
+import { resolveMusicUrlServer } from '@/lib/music/resolve-server';
 import { badRequest } from '@/lib/music-v2-api';
 
 export const runtime = 'nodejs';
@@ -56,31 +57,10 @@ async function resolveStreamUrl(
   if (inflight) return inflight;
 
   const resolverPromise = (async () => {
-    const urlResult = await lxPostJson<{ url?: string; error?: string }>(
-      '/api/music/url',
-      {
-        songInfo: {
-          id: song.songId,
-          name: song.name,
-          singer: song.artist,
-          source: song.source,
-          songmid: extractSongmid(song),
-          hash: song.hash,
-          interval: song.durationText,
-          copyrightId: song.copyrightId,
-          albumId: song.albumId,
-          lrcUrl: song.lrcUrl,
-          mrcUrl: song.mrcUrl,
-          trcUrl: song.trcUrl,
-        },
-        quality,
-      },
-      'auto'
-    );
-
-    const upstreamUrl = urlResult?.url;
+    const resolved = await resolveMusicUrlServer(song, quality);
+    const upstreamUrl = resolved?.url;
     if (!upstreamUrl) {
-      throw new Error(urlResult?.error || '获取音频流失败');
+      throw new Error('获取音频流失败');
     }
 
     setCachedStreamUrl(cacheKey, upstreamUrl);
