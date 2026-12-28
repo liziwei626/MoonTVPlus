@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { listLxSourceRecords } from '@/lib/music/lx-source-store';
+import { requireFeaturePermission } from '@/lib/permissions';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +12,13 @@ export const runtime = 'nodejs';
  */
 export async function GET(request: NextRequest) {
   try {
+    const authResult = await requireFeaturePermission(
+      request,
+      'music',
+      '无权限访问音乐功能'
+    );
+    if (authResult instanceof NextResponse) return authResult;
+
     const includeScript =
       new URL(request.url).searchParams.get('include') === 'script';
     const records = await listLxSourceRecords();

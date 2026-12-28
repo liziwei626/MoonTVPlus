@@ -383,6 +383,36 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   // 规范化标题用于聚合（繁简、季号、年份、画质等命名差异折叠为同一 key）
   const normalizeTitle = (title: string) => canonicalTitle(title);
 
+  // 只依据源站明确标注判断类型；推断类型（集数/备注解析）不算明确标注
+  const getExplicitType = (
+    item: SearchResult
+  ): 'movie' | 'tv' | null => {
+    if (
+      item.source === 'emby' ||
+      item.source?.startsWith('emby_') ||
+      item.source === 'openlist'
+    ) {
+      return item.type_name === '电影' ? 'movie' : 'tv';
+    }
+    const typeName = item.type_name?.toLowerCase() || '';
+    if (
+      typeName.includes('电影') ||
+      typeName.includes('movie') ||
+      (typeName.endsWith('片') && !typeName.includes('动漫'))
+    ) {
+      return 'movie';
+    }
+    if (
+      typeName.includes('剧') ||
+      typeName.includes('动漫') ||
+      typeName.includes('综艺') ||
+      typeName.includes('anime')
+    ) {
+      return 'tv';
+    }
+    return null;
+  };
+
   // 辅助函数：获取视频类型
   const getType = (item: SearchResult): 'movie' | 'tv' => {
     // 1. Emby 和 OpenList 源：使用 type_name（基于 TMDB，最可靠）
@@ -449,51 +479,44 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
   // 聚合后的结果（按标题和年份分组）
   const aggregatedResults = useMemo(() => {
-    //===== 阶段1：按 normalizedTitle-type 初步分组 =====
-    const preliminaryMap = new Map<string, SearchResult[]>();
-
+    //===== 阶段1：按 normalizedTitle 初步分组 =====
+    // 不先按类型拆：同一部剧常被不同源标成「古装仙侠 / 短剧 / 国产剧」等，
+    // 先按标题合并，只有明确同时存在电影版和剧集版时才按类型拆开。
+    const titleMap = new Map<string, SearchResult[]>();
     allExactSearchResults.forEach((item) => {
       const normalizedTitle = normalizeTitle(item.title);
-      const type = getType(item);
-      const preliminaryKey = `${normalizedTitle}-${type}`;
-
-      const arr = preliminaryMap.get(preliminaryKey) || [];
+      const arr = titleMap.get(normalizedTitle) || [];
       arr.push(item);
-      preliminaryMap.set(preliminaryKey, arr);
+      titleMap.set(normalizedTitle, arr);
     });
 
     //===== 阶段2：智能年份推断和最终分组 =====
     const finalMap = new Map<string, SearchResult[]>();
     const keyOrder: string[] = [];
 
-    preliminaryMap.forEach((group, preliminaryKey) => {
-      // 分离有年份和无年份的结果
+    const addYearGroups = (group: SearchResult[], baseKey: string) => {
       const withYear = new Map<string, SearchResult[]>();
       const withoutYear: SearchResult[] = [];
 
       group.forEach((item) => {
         const year = item.year;
-
-        // 判断是否为有效年份：必须是4位数字，且不能是空字符串或'unknown'
         if (
           year &&
           year.trim() !== '' &&
           year !== 'unknown' &&
           /^\d{4}$/.test(year)
         ) {
-          // 有有效年份
           const arr = withYear.get(year) || [];
           arr.push(item);
           withYear.set(year, arr);
         } else {
-          // 无年份（包括空字符串、'unknown'、null、undefined等）
           withoutYear.push(item);
         }
       });
 
-      // 有有效年份时：年份相差 <=1 的视为同一部（不同源年份标注略有出入），
+      // 年份相差 <=1 的视为同一部（不同源年份标注略有出入），
       // 相差 >=2 的保留为不同作品（同名翻拍等）。
-      // 无年份的结果只并入最大的一组，不再复制到每个年份组（避免同一条目重复出现）。
+      // 无年份的结果只并入最大的一组，不再复制到每个年份组。
       if (withYear.size > 0) {
         const yearNums = Array.from(withYear.keys())
           .map((y) => parseInt(y, 10))
@@ -513,7 +536,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         });
 
         if (clusters.length === 1) {
-          const finalKey = `${preliminaryKey}-${clusters[0].years[0]}`;
+          const finalKey = `${baseKey}-${clusters[0].years[0]}`;
           finalMap.set(finalKey, [...clusters[0].items, ...withoutYear]);
           keyOrder.push(finalKey);
         } else {
@@ -521,7 +544,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
             b.items.length > a.items.length ? b : a
           );
           clusters.forEach((cluster) => {
-            const finalKey = `${preliminaryKey}-${cluster.years[0]}`;
+            const finalKey = `${baseKey}-${cluster.years[0]}`;
             finalMap.set(
               finalKey,
               cluster === largest
@@ -532,10 +555,32 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
           });
         }
       } else if (withoutYear.length > 0) {
-        // 如果完全没有年份信息，单独成组
-        const finalKey = `${preliminaryKey}-unknown`;
+        const finalKey = `${baseKey}-unknown`;
         finalMap.set(finalKey, withoutYear);
         keyOrder.push(finalKey);
+      }
+    };
+
+    titleMap.forEach((group, titleKey) => {
+      const explicitTypes = new Set(
+        group
+          .map((item) => getExplicitType(item))
+          .filter((t): t is 'movie' | 'tv' => t !== null)
+      );
+      if (explicitTypes.size > 1) {
+        // 明确同时存在电影版与剧集版（例如「三体」），按类型分开
+        const byType = new Map<'movie' | 'tv', SearchResult[]>();
+        group.forEach((item) => {
+          const type = getType(item);
+          const arr = byType.get(type) || [];
+          arr.push(item);
+          byType.set(type, arr);
+        });
+        byType.forEach((items, type) =>
+          addYearGroups(items, `${titleKey}-${type}`)
+        );
+      } else {
+        addYearGroups(group, titleKey);
       }
     });
 

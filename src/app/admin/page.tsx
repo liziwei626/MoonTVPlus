@@ -17851,7 +17851,7 @@ const MusicConfigComponent = ({
         </div>
         <div className='text-sm text-blue-700 dark:text-blue-400 space-y-1'>
           <p>
-            • 音乐功能基于 lxserver 提供搜索、热搜、榜单、歌词与播放解析能力
+            • 音乐功能支持 lxserver 与落雪音源脚本；未配置 lxserver 时可用网易云/酷我/QQ/酷狗/咪咕原生接口兜底
           </p>
           <p>
             • 建议填写服务端 Base URL 与持久 Token，由 MoonTV 服务端代为访问
@@ -18088,7 +18088,7 @@ const MusicConfigComponent = ({
                 <div className='min-w-0'>
                   <div className='text-sm font-medium text-gray-900 dark:text-gray-100 truncate'>
                     {item.name}
-                    {item.version ? ` v${item.version}` : ''}
+                    {item.version ? ` ${/^v/i.test(item.version) ? item.version : `v${item.version}`}` : ''}
                   </div>
                   <div className='text-xs text-gray-500 dark:text-gray-400'>
                     {item.sources
