@@ -24,7 +24,7 @@ function formatDuration(sec: number): string | undefined {
 
 function decodeHtml(text: string): string {
   return String(text || '')
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex) =>
+    .replace(/\\+u([0-9a-fA-F]{4})/g, (_m, hex) =>
       String.fromCharCode(parseInt(hex, 16))
     )
     .replace(/&nbsp;/gi, ' ')
@@ -96,23 +96,7 @@ async function searchNetEase(q: string, page: number, limit: number): Promise<Mu
   if (!response.ok) throw new Error(`网易云搜索失败: ${response.status}`);
   const data: any = await response.json();
   const songs: any[] = data?.result?.songs || [];
-  return songs.map((song) => {
-    const durationSec = Math.round((song.duration || 0) / 1000);
-    return normalizeSong({
-      songId: `wy_${song.id}`,
-      source: 'wy',
-      songmid: String(song.id),
-      name: decodeHtml(song.name || ''),
-      artist: (song.artists || [])
-        .map((a: any) => a?.name)
-        .filter(Boolean)
-        .join(' / '),
-      album: song.album?.name,
-      cover: song.album?.picUrl || song.artists?.[0]?.img1v1Url,
-      durationSec,
-      durationText: formatDuration(durationSec),
-    });
-  });
+  return songs.map(mapNetEaseTrack);
 }
 
 async function searchKuwo(q: string, page: number, limit: number): Promise<MusicV2Song[]> {

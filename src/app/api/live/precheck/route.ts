@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { toWebStream } from '@/lib/live-http';
 import { requireFeaturePermission } from '@/lib/permissions';
+import { withEdgeCache } from '@/lib/server/edge-cache';
 import { fetchLiveSource, getLiveSource } from '@/lib/tvbox-live.server';
 
 export const runtime = 'nodejs';
@@ -27,6 +28,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Source not found' }, { status: 404 });
   }
 
+  return withEdgeCache('live-precheck', `${source || ''}|${url}`, 120, async () => {
   try {
     const decodedUrl = url;
 
@@ -104,4 +106,5 @@ export async function GET(request: NextRequest) {
       { status: 500 }
     );
   }
+  });
 }
