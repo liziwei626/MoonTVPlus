@@ -792,7 +792,7 @@ class LxSourceRuntime {
   private getWorker(entry: LxSourceEntry): WorkerHandle {
     let handle = this.workers.get(entry.id);
     if (!handle) {
-      handle = createLxWorker(entry, '/api/music/lx-proxy');
+      handle = createLxWorker(entry, `${window.location.origin}/api/music/lx-proxy`);
       this.workers.set(entry.id, handle);
     }
     return handle;
@@ -913,7 +913,7 @@ class LxSourceRuntime {
     name = '临时音源'
   ): Promise<{ ok: boolean; sources?: Record<string, LxScriptSourceInfo>; error?: string }> {
     const entry: LxSourceEntry = { id: `validate_${Date.now()}`, name, script };
-    const handle = createLxWorker(entry, '/api/music/lx-proxy');
+    const handle = createLxWorker(entry, `${window.location.origin}/api/music/lx-proxy`);
     try {
       const ready = await Promise.race([
         handle.ready,

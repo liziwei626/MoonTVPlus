@@ -9,7 +9,7 @@ import { MusicSource, MusicV2Song, normalizeSong } from '@/lib/music-v2';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const NATIVE_SOURCES: MusicSource[] = ['wy', 'kw'];
+const NATIVE_SOURCES: MusicSource[] = ['wy', 'kw', 'tx', 'kg', 'mg'];
 
 export function isNativeMusicSource(source: string): source is MusicSource {
   return (NATIVE_SOURCES as string[]).includes(source);
@@ -137,6 +137,114 @@ async function searchKuwo(q: string, page: number, limit: number): Promise<Music
   });
 }
 
+async function searchQQ(q: string): Promise<MusicV2Song[]> {
+  const url = `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(
+    q
+  )}&format=json`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`QQ 音乐搜索失败: ${response.status}`);
+  const data: any = await response.json();
+  const items: any[] = data?.data?.song?.itemlist || [];
+  return items.map((item) => {
+    const mid = String(item.mid || item.id || '');
+    return normalizeSong({
+      songId: `tx_${mid}`,
+      source: 'tx',
+      songmid: mid,
+      name: decodeHtml(item.name || ''),
+      artist: decodeHtml(item.singer || ''),
+    });
+  });
+}
+
+async function searchKugou(
+  q: string,
+  page: number,
+  limit: number
+): Promise<MusicV2Song[]> {
+  const url = `https://songsearch.kugou.com/song_search_v2?keyword=${encodeURIComponent(
+    q
+  )}&page=${page}&pagesize=${limit}&platform=WebFilter&userid=0&clientver=2000`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://www.kugou.com/' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`酷狗搜索失败: ${response.status}`);
+  const data: any = await response.json();
+  const lists: any[] = data?.data?.lists || [];
+  return lists.map((item) => {
+    const hash = String(item.HQFileHash || item.FileHash || item.SQFileHash || '');
+    const durationSec = Number(item.Duration || item.HQDuration) || 0;
+    const image = String(item.AlbumImage || item.Image || '').replace('{size}', '400');
+    return normalizeSong({
+      songId: `kg_${hash}`,
+      source: 'kg',
+      songmid: hash,
+      hash,
+      name: decodeHtml(item.SongName || ''),
+      artist: decodeHtml(item.SingerName || ''),
+      album: decodeHtml(item.AlbumName || '') || undefined,
+      cover: image || undefined,
+      durationSec,
+      durationText: formatDuration(durationSec),
+    });
+  });
+}
+
+async function searchMigu(
+  q: string,
+  page: number,
+  limit: number
+): Promise<MusicV2Song[]> {
+  const searchSwitch = encodeURIComponent(
+    JSON.stringify({
+      song: 1,
+      album: 0,
+      singer: 0,
+      tagSong: 1,
+      mvSong: 0,
+      bestShow: 1,
+      songlist: 1,
+    })
+  );
+  const url = `https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do?text=${encodeURIComponent(
+    q
+  )}&pageNo=${page}&pageSize=${limit}&searchSwitch=${searchSwitch}`;
+  const response = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://music.migu.cn/' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`咪咕搜索失败: ${response.status}`);
+  const data: any = await response.json();
+  const results: any[] = data?.songResultData?.result || [];
+  return results.map((item) => {
+    const copyrightId = String(item.copyrightId || '');
+    const id = copyrightId || String(item.id || item.contentId || '');
+    const singers = (item.singers || []).map((s: any) => s?.name).filter(Boolean);
+    const album = item.albums?.[0]?.name;
+    const imgItems: any[] = item.imgItems || [];
+    const cover =
+      imgItems.find((img) => img?.imgSizeType === '02')?.img ||
+      imgItems.find((img) => img?.imgSizeType === '03')?.img ||
+      imgItems[0]?.img;
+    return normalizeSong({
+      songId: `mg_${id}`,
+      source: 'mg',
+      songmid: id,
+      copyrightId: copyrightId || undefined,
+      name: decodeHtml(item.name || ''),
+      artist: singers.join(' / '),
+      album: album ? decodeHtml(album) : undefined,
+      cover,
+      lrcUrl: item.lyricUrl || undefined,
+      trcUrl: item.trcUrl || undefined,
+    });
+  });
+}
+
 export async function searchNativeMusic(
   source: MusicSource,
   q: string,
@@ -145,6 +253,9 @@ export async function searchNativeMusic(
 ): Promise<MusicV2Song[]> {
   if (source === 'wy') return searchNetEase(q, page, limit);
   if (source === 'kw') return searchKuwo(q, page, limit);
+  if (source === 'tx') return searchQQ(q);
+  if (source === 'kg') return searchKugou(q, page, limit);
+  if (source === 'mg') return searchMigu(q, page, limit);
   return [];
 }
 
